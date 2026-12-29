@@ -1,0 +1,103 @@
+All draft passes of a step in one CUDA graph, with the sparse attention's metadata updated in place.
+
+vLLM does this for attention backends that say how. MISTRAL_SPARSE_MQA did not, so the host built its metadata
+anew for each draft pass ("rebuilding the draft decode metadata eagerly" in Wave 1's log). Almost all of it are
+views of the runner's buffers, which the runner advances inside the graph; the backend now writes the rest there.
+
+The sparse index did say how, but left out the slots that it writes its keys to: a draft kept older ones, which may
+be in blocks of other requests by then. It did no harm while the attention could not, since vLLM then builds all
+anew. Now they are computed again for each draft.
+
+And b12x's kernels for the drafter's own layers are compiled at the start, as the target's were.
+
+diff --git a/vllm/model_executor/warmup/b12x_warmup.py b/vllm/model_executor/warmup/b12x_warmup.py
+index ae645ea0a5c6..c6de9e095708 100644
+--- a/vllm/model_executor/warmup/b12x_warmup.py
++++ b/vllm/model_executor/warmup/b12x_warmup.py
+@@ -76,8 +76,10 @@ def b12x_warmup(worker: "Worker", cudagraph_capture_sizes: list[int]) -> None:
+         max_tokens=max_tokens,
+         cudagraph_capture_sizes=serving_sizes,
+     )
++    # The drafter is outside the target's module tree, and its projection is wider.
++    models = (worker.get_model(), worker.get_draft_model())
+     units = _collect_warmup_units(
+-        worker.get_model(),
++        torch.nn.ModuleList(model for model in models if model is not None),
+         token_counts,
+         output_dtype,
+     )
+diff --git a/vllm/models/kimi_k3/common/dsa_cache.py b/vllm/models/kimi_k3/common/dsa_cache.py
+index 299280d9d4da..8f7c8af2fc27 100644
+--- a/vllm/models/kimi_k3/common/dsa_cache.py
++++ b/vllm/models/kimi_k3/common/dsa_cache.py
+@@ -4,6 +4,7 @@
+ 
+ import math
+ from dataclasses import dataclass, fields, replace
++from functools import partial
+ from typing import Self
+ 
+ import torch
+@@ -95,7 +96,8 @@ class KimiK3IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
+         common_attn_metadata: CommonAttentionMetadata,
+         fast_build: bool = False,
+     ) -> DeepseekV32IndexerMetadata:
+-        slot_mapping = get_compressed_slot_mapping(
++        write_slots = partial(
++            get_compressed_slot_mapping,
+             common_attn_metadata.num_actual_tokens,
+             common_attn_metadata.slot_mapping,
+             common_attn_metadata.query_start_loc,
+@@ -109,9 +111,10 @@ class KimiK3IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
+         )
+         metadata = super().build(
+             common_prefix_len,
+-            replace(common_attn_metadata, slot_mapping=slot_mapping),
++            replace(common_attn_metadata, slot_mapping=write_slots()),
+             fast_build,
+         )
++        metadata.write_slots = write_slots
+         if self.indexer_uses_fp4 and current_platform.is_rocm() and metadata.prefill:
+             from vllm.models.kimi_k3.amd.ops.fp4_indexer_prefill import (
+                 prepare_prefill_metadata,
+@@ -125,6 +128,14 @@ class KimiK3IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
+             )
+         return metadata
+ 
++    def update_draft_decode_metadata(
++        self, metadata: DeepseekV32IndexerMetadata
++    ) -> None:
++        super().update_draft_decode_metadata(metadata)
++        # From the runner's buffers, which it has moved on by a token. Ours still
++        # has the slots of the step before, or of blocks that others have now.
++        metadata.write_slots()
++
+ 
+ class KimiK3IndexerBackend(DeepseekV32IndexerBackend):
+     @staticmethod
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa.py b/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa.py
+index c7585e1b85ac..24883ad93851 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa.py
+@@ -284,6 +284,7 @@ class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
+     ) -> None:
+         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+         self.dcp_size = vllm_config.parallel_config.decode_context_parallel_size
++        self.supports_draft_decode_metadata_update = self.dcp_size == 1
+         self.token_to_req_buffer = torch.empty(
+             vllm_config.scheduler_config.max_num_batched_tokens,
+             dtype=torch.int32,
+@@ -353,6 +354,13 @@ class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
+             else None,
+         )
+ 
++    def update_draft_decode_metadata(self, metadata: SparseMQAMetadata) -> None:
++        """A draft step has one token of each request. All but their numbers are
++        views of the runner's buffers, which it updates itself; this buffer is ours,
++        and a prompt may have used it since."""
++        assert metadata.prefill is None
++        torch.arange(len(metadata.token_to_req), out=metadata.token_to_req)
++
+     def _build_prefill(
+         self,
+         common_attn_metadata: CommonAttentionMetadata,

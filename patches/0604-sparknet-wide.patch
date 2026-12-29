@@ -1,0 +1,208 @@
+Fuse the ordered RoCE sum with residual, RMSNorm and MXFP8 for tight decode. Launch router and latent down on the side stream for shortcut windows. Keep the existing transport for large batches.
+
+--- a/vllm/models/mistral/mistral_large5/nvidia/model.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/model.py
+@@ -464,6 +464,9 @@
+             )
+         else:
+             mixer_output = self.self_attn(linear_input, normed_hidden_states=normed)
++        # 52 block boundaries and four dense FFN inputs can fold the sum
++        # into the following read. The shortcut branch does useful work beside it.
++        fused_window = -1
+         if (
+             windows is not None
+             and prefetch.OVERLAP_SHORTCUT
+@@ -482,6 +485,8 @@
+                     windows[0],
+                 )
+             )
++        elif windows is not None and prefetch.FUSE_ROCE:
++            fused_window = windows[0]
+         elif windows is not None:
+             mixer_output = torch.ops.vllm.ml5_prefetch_all_reduce(
+                 mixer_output, windows[0]
+@@ -519,6 +524,7 @@
+                 None,
+                 (ffn_read,),
+                 reduce_update=reduce_update,
++                reduce_window=fused_window,
+             )
+             if gather is not None:
+                 normed_ffn = stored_normed(ffn_result)
+@@ -568,9 +574,14 @@
+                 if scatter is not None:
+                     update = maybe_scatter_sublayer(self.mlp, update, scatter)
+             if windows is not None:
+-                update = torch.ops.vllm.ml5_prefetch_all_reduce(update, windows[1])
++                if prefetch.FUSE_ROCE:
++                    fused_window = windows[1]
++                else:
++                    update = torch.ops.vllm.ml5_prefetch_all_reduce(update, windows[1])
+ 
+         if self.next_wide_reads is None:
++            if fused_window >= 0:
++                update = torch.ops.vllm.ml5_prefetch_all_reduce(update, fused_window)
+             if reduce_update:
+                 update = tensor_model_parallel_all_reduce(update)
+             if extra_update is not None:
+@@ -582,6 +593,7 @@
+             extra_update,
+             reads_for(self.next_wide_reads()),
+             reduce_update=reduce_update,
++            reduce_window=fused_window,
+         )
+ 
+ 
+--- a/vllm/models/mistral/mistral_large5/nvidia/prefetch.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/prefetch.py
+@@ -30,7 +30,8 @@
+ from vllm.utils.torch_utils import current_stream, direct_register_custom_op
+ from vllm.v1.worker.ubatching import dbo_enabled
+ 
+-ENABLED = sm121.PREFETCH_BYTES > 0
++FUSE_ROCE = sm121.FUSE_ROCE
++ENABLED = sm121.PREFETCH_BYTES > 0 or FUSE_ROCE
+ OVERLAP_SHORTCUT = os.environ.get("VLLM_ML5_OVERLAP_SHORTCUT", "0") == "1"
+ # Beyond this, kernels are bound by compute and the prefetch only takes L2 from them.
+ MAX_ROWS = 64
+@@ -88,23 +89,31 @@
+         _Side.mlps += [layer.mlp] * len(ahead)
+ 
+ 
+-def _prefetch_all_reduce(x: torch.Tensor, window: int) -> torch.Tensor:
++def begin_prefetch(x: torch.Tensor, window: int) -> None:
+     side, main = _Side.stream, current_stream()
+     assert side is not None
+     weights = _Side.windows[window]
+     # A piecewise graph is cut between windows, which would part a fork from its join.
+     if (
+-        weights is not None
++        weights is not None and sm121.PREFETCH_BYTES and not dbo_enabled()
+         and x.shape[0] <= MAX_ROWS
+         and get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.PIECEWISE
+     ):
+         side.wait_stream(main)
+         sm121.launch_prefetch(side.cuda_stream, sm121.plan_prefetch(weights()))
+         _Side.pending = True
++
++
++def end_prefetch(window: int) -> None:
++    if _Side.windows[window] is None and _Side.pending:
++        current_stream().wait_stream(_Side.stream)
++        _Side.pending = False
++
++
++def _prefetch_all_reduce(x: torch.Tensor, window: int) -> torch.Tensor:
++    begin_prefetch(x, window)
+     x = tensor_model_parallel_all_reduce(x)
+-    if weights is None and _Side.pending:
+-        main.wait_stream(side)
+-        _Side.pending = False
++    end_prefetch(window)
+     return x
+ 
+ 
+@@ -132,7 +141,10 @@
+         else QuantizedActivation(down, scale, shortcut.dtype, down.shape, kMxfp8Dynamic)
+     )
+     # In a step that is cut in two, the other half computes during the all-reduce.
+-    if mixer.shape[0] <= MAX_ROWS or dbo_enabled():
++    # For the tight decode graphs run the actual projections instead of
++    # pulling the same weights through L2 in a second kernel.
++    tight = FUSE_ROCE and mixer.shape[0] <= 16
++    if dbo_enabled() or (mixer.shape[0] <= MAX_ROWS and not tight):
+         mixer = _prefetch_all_reduce(mixer, window)
+         return mixer, moe.gate(shortcut)[0], moe.routed_expert_down_proj(rows)[0]
+     side.wait_stream(main)
+--- a/vllm/models/mistral/mistral_large5/nvidia/wide_residual.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/wide_residual.py
+@@ -243,6 +243,7 @@
+     eps2: float,
+     store_normed2: bool,
+     quantize2: bool,
++    reduce_window: int = -1,
+ ) -> _Outputs:
+     new_streams = (
+         torch.empty_like(streams, memory_format=torch.contiguous_format)
+@@ -275,6 +276,7 @@
+     eps2: float,
+     store_normed2: bool,
+     quantize2: bool,
++    reduce_window: int = -1,
+ ) -> _Outputs:
+     outputs = _fused_wide_write_read_rms_norm_fake(
+         streams,
+@@ -330,6 +332,31 @@
+             extra_update.shape,
+             extra_update.stride(),
+         )
++    if reduce_window >= 0:
++        from vllm.distributed.device_communicators import sparknet_roce
++        from vllm.models.mistral.mistral_large5.nvidia import prefetch
++
++        comm = sparknet_roce._comm
++        assert write and write_logit is not None and retention_logit is not None
++        if (
++            sm121.FUSE_ROCE and num_streams == 3 and hidden_size == 5632
++            and sm121.wide_supported(hidden_size, (streams, update, extra_update, weight, weight2))
++            and all(t.dtype == torch.float32 and t.is_contiguous()
++                    for t in (read_logit, read_logit2, write_logit, retention_logit))
++            and sm121.can_fuse(comm, update)
++        ):
++            reads = [(read_logit, weight, eps, out), (read_logit2, weight2, eps2, out2)]
++            quantized = [(q, scales), (q2, scales2)]
++            count = 2 if read2 else 1
++            prefetch.begin_prefetch(update, reduce_window)
++            sm121.reduce_wide(
++                comm, streams, update, extra_update, write_logit, retention_logit,
++                max_forget, new_streams, reads[:count], quantized[:count],
++            )
++            prefetch.end_prefetch(reduce_window)
++            return outputs
++        update = prefetch._prefetch_all_reduce(update, reduce_window)
++
+     # LAB: one CUDA kernel for every row count, so a row's result never depends on the
+     # batch. It sums the squares in another order than Triton's.
+     if (
+@@ -481,12 +508,14 @@
+         reads: tuple[WideRead, ...],
+         *,
+         reduce_update: bool = False,
++        reduce_window: int = -1,
+     ) -> tuple[torch.Tensor, tuple[WideReadResult, ...]]:
+         return wide_reads(
+             hidden_states,
+             reads,
+             (self, update, extra_update),
+             reduce_update=reduce_update,
++            reduce_window=reduce_window,
+         )
+ 
+ 
+@@ -497,6 +526,7 @@
+     | None = None,
+     *,
+     reduce_update: bool = False,
++    reduce_window: int = -1,
+ ) -> tuple[torch.Tensor, tuple[WideReadResult, ...]]:
+     """Optional write, then up to two read+RMSNorms (+ MXFP8 quant) in one kernel."""
+     connection, update, extra_update = write if write is not None else (None,) * 3
+@@ -509,7 +539,9 @@
+     ):
+         if connection is not None:
+             assert update is not None, "a write needs an update"
+-            if reduce_update:
++            if reduce_window >= 0:
++                update = torch.ops.vllm.ml5_prefetch_all_reduce(update, reduce_window)
++            elif reduce_update:
+                 update = tensor_model_parallel_all_reduce(update)
+             if extra_update is not None:
+                 update = update + extra_update
+@@ -546,6 +578,7 @@
+         connection.max_forget if connection is not None else 0.0,
+         *args[0],
+         *(args[1] if len(args) == 2 else (None, None, 0.0, False, False)),
++        *((reduce_window,) if reduce_window >= 0 else ()),
+     )
+     results = tuple(
+         (

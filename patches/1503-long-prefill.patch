@@ -1,0 +1,13 @@
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -1995,6 +1995,10 @@
+                 )
+                 return self.kv_connector.add_kv_checksums(output)
+
++        if not dummy_run and scheduler_output.total_num_scheduled_tokens > 8192:
++            from ml5_spark.pager import prepare_long_prefill
++            prepare_long_prefill()
++
+         # Get batch descriptor and sync across DP ranks.
+         num_reqs = len(scheduler_output.num_scheduled_tokens)
+         num_toks = scheduler_output.total_num_scheduled_tokens

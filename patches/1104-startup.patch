@@ -1,0 +1,72 @@
+--- a/flashinfer/experimental/b12x/gemm/bf12_csr_gemv/_weight.py
++++ b/flashinfer/experimental/b12x/gemm/bf12_csr_gemv/_weight.py
+@@ -284,9 +284,9 @@
+     # (-0.0 and subnormals) remain counted at exponent 0.
+     counts = torch.zeros(256, dtype=torch.int64, device=device)
+     for part in parts:
+-        u16 = part.view(torch.uint16).to(torch.int32)
+-        counts += torch.bincount(((u16 >> 7) & 0xFF).flatten(), minlength=256)
+-        counts[0] -= (u16 == 0).sum()
++        bits = part.view(torch.int16)
++        counts += torch.bincount(((bits >> 7) & 0xFF).flatten().int(), minlength=256)
++        counts[0] -= (bits == 0).sum()
+     _, top_idx = torch.sort(counts, descending=True, stable=True)
+     top15 = torch.sort(top_idx[:15]).values.to(torch.uint8)
+
+@@ -300,7 +300,10 @@
+         device=device,
+     )
+     tiles = packed_dense.split(_ROWS_AT_A_TIME // BF12_TILE_N)
+-    outliers = [_pack_rows(part, top15, out) for part, out in zip(parts, tiles)]
++    inv = torch.full((256,), BF12_OUTLIER_CODE, dtype=torch.uint8, device=device)
++    inv[top15.to(torch.int64)] = torch.arange(15, dtype=torch.uint8, device=device)
++
++    outliers = [_pack_rows(part, inv, out) for part, out in zip(parts, tiles)]
+     col_val = torch.cat([values for _, values in outliers])
+     if col_val.numel() > _MAX_INT32:
+         raise ValueError(
+@@ -321,32 +324,25 @@
+
+
+ def _pack_rows(
+-    weight: torch.Tensor, top15: torch.Tensor, out: torch.Tensor
++    weight: torch.Tensor, inv: torch.Tensor, out: torch.Tensor
+ ) -> tuple[torch.Tensor, torch.Tensor]:
+     """Pack some rows into ``out``. Returns each row's outlier count, and the outliers."""
+     n, k = weight.shape
+-    device = weight.device
+-    u16 = weight.view(torch.uint16).to(torch.int32)
+-    exps = (u16 >> 7) & 0xFF
+-    pos_zero = u16 == 0
+-
+-    inv = torch.full((256,), BF12_OUTLIER_CODE, dtype=torch.uint8, device=device)
+-    inv[top15.to(torch.int64)] = torch.arange(15, dtype=torch.uint8, device=device)
+-
+-    codes = inv[exps]
+-    outlier_code = torch.tensor(BF12_OUTLIER_CODE, dtype=torch.uint8, device=device)
+-    codes = torch.where(pos_zero, outlier_code, codes)
+-    is_outlier = (codes == BF12_OUTLIER_CODE) & (~pos_zero)
+-
+-    sign = ((u16 >> 15) & 1).to(torch.uint8)
+-    mant = (u16 & 0x7F).to(torch.uint8)
+-    sm = torch.where(is_outlier, torch.zeros_like(mant), (sign << 7) | mant)
++    # Stay in 16 bits until indexing. Code 15 always clears the dense sign/mantissa.
++    bits = weight.view(torch.int16)
++    codes = inv[((bits >> 7) & 255).int()]
++    pos_zero = bits == 0
++    codes.masked_fill_(pos_zero, BF12_OUTLIER_CODE)
++    escape = codes == BF12_OUTLIER_CODE
++    sm = ((bits & 127) | ((bits >> 8) & 128)).byte()
++    sm.masked_fill_(escape, 0)
++    is_outlier = escape & ~pos_zero
+     exp_packed = (codes[:, 0::2] | (codes[:, 1::2] << 4)).contiguous()
+
+     out_rows, out_cols = torch.nonzero(is_outlier, as_tuple=True)
+-    out_vals = u16[out_rows, out_cols].to(torch.int64)
++    out_vals = bits[out_rows, out_cols].long() & 65535
+     col_val = ((out_vals << 16) | out_cols.to(torch.int64)).to(torch.uint32)
+-    row_counts = torch.bincount(out_rows, minlength=n)
++    row_counts = is_outlier.sum(dim=1, dtype=torch.int32)
+
+     nt = n // BF12_TILE_N
+     kc = k // BF12_CHUNK_K

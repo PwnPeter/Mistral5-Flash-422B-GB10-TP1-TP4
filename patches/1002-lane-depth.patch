@@ -1,0 +1,51 @@
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -973,6 +973,12 @@
+                 + request.num_output_placeholders
+                 - request.num_computed_tokens
+             )
++            if (self.depth_controller is not None
++                    and request.request_id in self.depth_controller.trim
++                    and not request.use_structured_output
++                    and num_new_tokens == 1 + len(request.spec_token_ids)):
++                # The existing token-budget path slices the prefix before KV and logits accounting.
++                num_new_tokens = min(num_new_tokens, 2)
+             if 0 < long_prefill_token_threshold < num_new_tokens:
+                 num_new_tokens = long_prefill_token_threshold
+             num_new_tokens = min(
+@@ -2045,8 +2051,8 @@
+             if self.depth_controller is not None:
+                 if len(scheduled_new_reqs) == len(num_scheduled_tokens):
+                     self.depth_controller.new_batch()
+-                num_spec_tokens_to_schedule = self.depth_controller.choose(
+-                    num_spec_tokens_to_schedule, len(num_scheduled_tokens)
++                num_spec_tokens_to_schedule = self.depth_controller.plan(
++                    num_spec_tokens_to_schedule, num_scheduled_tokens
+                 )
+
+         scheduler_output = SchedulerOutput(
+@@ -2758,7 +2764,14 @@
+                 len(drafts.get(r, ())) == k and n == k + 1
+                 for r, n in num_scheduled_tokens.items()
+             )
+-            self.depth_controller.finished(list(num_scheduled_tokens.values()) if steady else [])
++            packed = (not steady and k > 1 and len(drafts) == len(num_scheduled_tokens)
++                      and bool(drafts) and max(map(len, drafts.values())) == k
++                      and all(len(drafts[r]) in (1, k) and n == len(drafts[r]) + 1
++                              for r, n in num_scheduled_tokens.items()))
++            self.depth_controller.finished(
++                list(num_scheduled_tokens.values()) if steady or packed else [],
++                k if packed else 0,
++            )
+         num_drafted_tokens_per_req = model_runner_output.num_drafted_tokens_per_req
+         num_verified_tokens_per_req = model_runner_output.num_verified_tokens_per_req
+         pooler_outputs = model_runner_output.pooler_output
+@@ -2878,7 +2891,7 @@
+                 num_sampled = self.num_sampled_tokens_per_step
+                 num_accepted = max(len(generated_token_ids) - num_sampled, 0)
+                 if self.depth_controller is not None and not output_is_stale:
+-                    self.depth_controller.observe(num_verified, num_accepted)
++                    self.depth_controller.observe(num_verified, num_accepted, req_id)
+                 num_rejected = len(scheduled_spec_token_ids) - num_accepted
+                 # Rejections roll back num_computed_tokens (and, under async
+                 # scheduling, num_output_placeholders, which covers the spec

@@ -1,0 +1,8 @@
+.git
+.venv*
+.work*
+**/__pycache__
+**/*.pyc
+wave*_*
+tests
+*.md

@@ -1,0 +1,115 @@
+Use one canonical distribution across reordered labels. Bound reuse to the same API worker, model, auth, cache salt, tokenized inputs and DP rank.
+
+--- a/vllm/entrypoints/generate/generative_scoring/serving.py
++++ b/vllm/entrypoints/generate/generative_scoring/serving.py
+@@ -9,10 +9,15 @@
+ """
+ 
+ import asyncio
++import hashlib
+ import math
+ import time
+ from typing import Any, Literal
+ 
++from weakref import WeakValueDictionary
++
++import msgspec
++from cachetools import TTLCache
+ from fastapi import Request
+ from pydantic import Field, model_validator
+ 
+@@ -191,6 +196,9 @@
+         )
+         self.engine_client = engine_client
+         self.renderer = engine_client.renderer
++        # Store only full-vocabulary logprobs and counts, never prompts or API keys.
++        self._scores = TTLCache(maxsize=16384, ttl=60, getsizeof=lambda rows: sum(len(v) for v, _ in rows))
++        self._scoring_locks = WeakValueDictionary()
+ 
+     async def create_generative_scoring(
+         self,
+@@ -267,9 +275,12 @@
+             return self.create_error_response(e)
+ 
+         # Request label scores by ID so the top-k logprobs limit does not apply.
++        labels = sorted(set(request.label_token_ids))
+         sampling_params = SamplingParams(
+             max_tokens=1,
+-            logprob_token_ids=request.label_token_ids,
++            temperature=0.0,
++            skip_reading_prefix_cache=True,
++            logprob_token_ids=labels,
+             n=1,
+             watermarking=False,
+         )
+@@ -289,17 +300,27 @@
+                 lora_request=lora_request,
+             )
+ 
++        # Independent forwards can differ through atomic MoE sums. All permutations
++        # of a label set must read the same distribution, even when requested together.
++        rank = self._get_data_parallel_rank(raw_request)
++        auth = raw_request.headers.get("authorization") if raw_request else None
++        reusable = lora_request is None and len(engine_inputs) * len(labels) <= self._scores.maxsize
++        key = hashlib.sha256(msgspec.json.encode((
++            request.model, rank, auth, request.cache_salt, engine_inputs, labels,
++        ))).digest() if reusable else None
++        lock = self._scoring_locks.setdefault(key, asyncio.Lock()) if reusable else asyncio.Lock()
+         try:
+-            reads = await next_token_label_reads(
+-                self.engine_client,
+-                engine_inputs,
+-                [sampling_params] * len(engine_inputs),
+-                request_id,
+-                lora_request=lora_request,
+-                trace_headers=trace_headers,
+-                priority=request.priority,
+-                data_parallel_rank=self._get_data_parallel_rank(raw_request),
+-            )
++            async with lock:
++                rows = self._scores.get(key)
++                if rows is None:
++                    reads = await next_token_label_reads(
++                        self.engine_client, engine_inputs, [sampling_params] * len(engine_inputs),
++                        request_id, lora_request=lora_request, trace_headers=trace_headers,
++                        priority=request.priority, data_parallel_rank=rank,
++                    )
++                    rows = [(r.logprobs, len(r.result.outputs[0].token_ids)) for r in reads]
++                    if reusable and all(math.isfinite(v) for row, _ in rows for v in row):
++                        self._scores[key] = rows
+         except asyncio.CancelledError:
+             return self.create_error_response("Client disconnected")
+         except ValueError as e:
+@@ -315,8 +336,8 @@
+         total_prompt_tokens = 0
+         total_completion_tokens = 0
+ 
+-        for i, read in enumerate(reads):
+-            label_logprobs = dict(zip(request.label_token_ids, read.logprobs))
++        for i, (values, generated) in enumerate(rows):
++            label_logprobs = dict(zip(labels, values, strict=True))
+ 
+             # Compute probabilities based on apply_softmax setting
+             token_probs = self._compute_probabilities(
+@@ -338,7 +359,7 @@
+ 
+             # Update token counts
+             total_prompt_tokens += prompt_token_counts[i]
+-            total_completion_tokens += len(read.result.outputs[0].token_ids)
++            total_completion_tokens += generated
+ 
+         # Build response
+         model_name = self.models.model_name(lora_request)
+@@ -444,7 +465,11 @@
+                 token_id: math.exp(logprob - max_logprob)
+                 for token_id, logprob in label_logprobs.items()
+             }
+-            sum_exp = sum(exp_values.values())
++            sum_exp = math.fsum(exp_values.values())
++            if len(exp_values) == 2:
++                small, large = sorted(exp_values, key=exp_values.get)
++                tail = exp_values[small] / sum_exp
++                return {small: tail, large: 1.0 - tail}
+ 
+             return {
+                 token_id: exp_val / sum_exp for token_id, exp_val in exp_values.items()

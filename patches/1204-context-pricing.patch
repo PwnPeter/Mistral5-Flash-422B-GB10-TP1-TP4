@@ -1,0 +1,39 @@
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -857,6 +857,12 @@
+             for i, r in enumerate(batch)
+         }
+
++    def _long_c4(self, scheduled: dict[str, int]) -> bool:
++        return len(scheduled) == 4 and all(
++            r in self.requests and self.requests[r].num_prompt_tokens >= 32768
++            for r in scheduled
++        )
++
+     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
+         self.current_step += 1
+         # NOTE(woosuk) on the scheduling algorithm:
+@@ -2051,8 +2057,14 @@
+             if self.depth_controller is not None:
+                 if len(scheduled_new_reqs) == len(num_scheduled_tokens):
+                     self.depth_controller.new_batch()
++                remaining = None
++                if self._long_c4(num_scheduled_tokens):
++                    remaining = {
++                        r: max(1, self.requests[r].max_tokens - self.requests[r].num_output_tokens)
++                        for r in num_scheduled_tokens
++                    }
+                 num_spec_tokens_to_schedule = self.depth_controller.plan(
+-                    num_spec_tokens_to_schedule, num_scheduled_tokens
++                    num_spec_tokens_to_schedule, num_scheduled_tokens, remaining
+                 )
+
+         scheduler_output = SchedulerOutput(
+@@ -2771,6 +2783,7 @@
+             self.depth_controller.finished(
+                 list(num_scheduled_tokens.values()) if steady or packed else [],
+                 k if packed else 0,
++                long_context=self._long_c4(num_scheduled_tokens),
+             )
+         num_drafted_tokens_per_req = model_runner_output.num_drafted_tokens_per_req
+         num_verified_tokens_per_req = model_runner_output.num_verified_tokens_per_req

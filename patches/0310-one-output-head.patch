@@ -1,0 +1,280 @@
+The output head in BF12 only, packed before the KV cache in little memory.
+
+ring-s8 (0111) packs the BF16 head to BF12 + CSR, which has the same bits, at its first use. That was in the middle of
+the warm-up: b12x made integers of the whole head for it, nine times its size, and the BF16 head stayed beside it. On
+three Sparks, 8 GiB came and went while the KV cache was there and the graphs were about to be captured.
+
+b12x now packs 1,024 rows at a time, to the same result. The runner has it done when the drafter has made its own heads
+from the BF16 one, drops that, and gives everything that loading took back to the system. Prompts' log probabilities,
+one row for each token, go through BF12 too: b12x takes any number of rows.
+
+diff --git a/flashinfer/experimental/b12x/gemm/bf12_csr_gemv/_weight.py b/flashinfer/experimental/b12x/gemm/bf12_csr_gemv/_weight.py
+index 57c81b0d3248..a3bc66507880 100644
+--- a/flashinfer/experimental/b12x/gemm/bf12_csr_gemv/_weight.py
++++ b/flashinfer/experimental/b12x/gemm/bf12_csr_gemv/_weight.py
+@@ -38,6 +38,7 @@ def select_schedule(max_rows: int) -> tuple[int, int, int]:
+ 
+ 
+ _MAX_INT32 = (1 << 31) - 1
++_ROWS_AT_A_TIME = 1024  # their integers take 20 times the space of the packed rows
+ 
+ 
+ def _normalize_exp_lut(exp_lut: Sequence[int] | torch.Tensor) -> tuple[int, ...]:
+@@ -276,16 +277,16 @@ def pack_bf12_csr_weight(weight: torch.Tensor) -> BF12CSRWeight:
+ 
+     n, k = validate_weight_geometry(weight.shape[0], weight.shape[1])
+     device = weight.device
+-
+-    u16 = weight.view(torch.uint16).to(torch.int32)
+-    exps = (u16 >> 7) & 0xFF
+-    pos_zero = u16 == 0
++    parts = weight.split(_ROWS_AT_A_TIME)
+ 
+     # Code 15 with sm == 0 always decodes to +0.0 (exp_lut[15] == 0), so +0.0
+     # never needs a LUT slot or a CSR entry.  Non-+0.0 exponent-0 values
+     # (-0.0 and subnormals) remain counted at exponent 0.
+-    counts = torch.bincount(exps.flatten(), minlength=256)
+-    counts[0] = counts[0] - pos_zero.sum()
++    counts = torch.zeros(256, dtype=torch.int64, device=device)
++    for part in parts:
++        u16 = part.view(torch.uint16).to(torch.int32)
++        counts += torch.bincount(((u16 >> 7) & 0xFF).flatten(), minlength=256)
++        counts[0] -= (u16 == 0).sum()
+     _, top_idx = torch.sort(counts, descending=True, stable=True)
+     top15 = torch.sort(top_idx[:15]).values.to(torch.uint8)
+ 
+@@ -293,6 +294,42 @@ def pack_bf12_csr_weight(weight: torch.Tensor) -> BF12CSRWeight:
+     lut[:15] = top15
+     lut[BF12_OUTLIER_CODE] = 0
+ 
++    packed_dense = torch.empty(
++        (n // BF12_TILE_N, k // BF12_CHUNK_K, BF12_CHUNK_BYTES),
++        dtype=torch.uint8,
++        device=device,
++    )
++    tiles = packed_dense.split(_ROWS_AT_A_TIME // BF12_TILE_N)
++    outliers = [_pack_rows(part, top15, out) for part, out in zip(parts, tiles)]
++    col_val = torch.cat([values for _, values in outliers])
++    if col_val.numel() > _MAX_INT32:
++        raise ValueError(
++            f"outlier count {col_val.numel()} exceeds int32 CSR row_ptr capacity"
++        )
++    row_ptr = torch.zeros(n + 1, dtype=torch.int32, device=device)
++    row_ptr[1:] = torch.cumsum(torch.cat([rows for rows, _ in outliers]), dim=0)
++
++    exp_lut = tuple(int(v) for v in lut.cpu().tolist())
++    return BF12CSRWeight(
++        packed_dense=packed_dense,
++        csr_row_ptr=row_ptr,
++        csr_col_val=col_val,
++        exp_lut=exp_lut,
++        out_features=n,
++        in_features=k,
++    )
++
++
++def _pack_rows(
++    weight: torch.Tensor, top15: torch.Tensor, out: torch.Tensor
++) -> tuple[torch.Tensor, torch.Tensor]:
++    """Pack some rows into ``out``. Returns each row's outlier count, and the outliers."""
++    n, k = weight.shape
++    device = weight.device
++    u16 = weight.view(torch.uint16).to(torch.int32)
++    exps = (u16 >> 7) & 0xFF
++    pos_zero = u16 == 0
++
+     inv = torch.full((256,), BF12_OUTLIER_CODE, dtype=torch.uint8, device=device)
+     inv[top15.to(torch.int64)] = torch.arange(15, dtype=torch.uint8, device=device)
+ 
+@@ -307,21 +344,9 @@ def pack_bf12_csr_weight(weight: torch.Tensor) -> BF12CSRWeight:
+     exp_packed = (codes[:, 0::2] | (codes[:, 1::2] << 4)).contiguous()
+ 
+     out_rows, out_cols = torch.nonzero(is_outlier, as_tuple=True)
+-    if out_rows.numel() > _MAX_INT32:
+-        raise ValueError(
+-            f"outlier count {out_rows.numel()} exceeds int32 CSR row_ptr capacity"
+-        )
+-    if out_rows.numel() > 0:
+-        out_vals = u16[out_rows, out_cols].to(torch.int64)
+-        col_val = (
+-            ((out_vals << 16) | out_cols.to(torch.int64)).to(torch.uint32).contiguous()
+-        )
+-        row_counts = torch.bincount(out_rows, minlength=n)
+-        row_ptr = torch.zeros(n + 1, dtype=torch.int32, device=device)
+-        row_ptr[1:] = torch.cumsum(row_counts, dim=0).to(torch.int32)
+-    else:
+-        col_val = torch.empty((0,), dtype=torch.uint32, device=device)
+-        row_ptr = torch.zeros(n + 1, dtype=torch.int32, device=device)
++    out_vals = u16[out_rows, out_cols].to(torch.int64)
++    col_val = ((out_vals << 16) | out_cols.to(torch.int64)).to(torch.uint32)
++    row_counts = torch.bincount(out_rows, minlength=n)
+ 
+     nt = n // BF12_TILE_N
+     kc = k // BF12_CHUNK_K
+@@ -334,17 +359,8 @@ def pack_bf12_csr_weight(weight: torch.Tensor) -> BF12CSRWeight:
+         .contiguous()
+         .reshape(nt, kc, 1024)
+     )
+-    packed_dense = torch.cat([sm_lo, sm_hi, exp_lh], dim=-1).contiguous()
+-
+-    exp_lut = tuple(int(v) for v in lut.cpu().tolist())
+-    return BF12CSRWeight(
+-        packed_dense=packed_dense,
+-        csr_row_ptr=row_ptr,
+-        csr_col_val=col_val,
+-        exp_lut=exp_lut,
+-        out_features=n,
+-        in_features=k,
+-    )
++    torch.cat([sm_lo, sm_hi, exp_lh], dim=-1, out=out)
++    return row_counts, col_val
+ 
+ 
+ @torch.no_grad()
+diff --git a/vllm/model_executor/layers/logits_processor.py b/vllm/model_executor/layers/logits_processor.py
+index d1f0b07db84f..f16e54440690 100644
+--- a/vllm/model_executor/layers/logits_processor.py
++++ b/vllm/model_executor/layers/logits_processor.py
+@@ -138,6 +138,43 @@ class LogitsProcessor(PluggableLayer):
+             logits = tensor_model_parallel_gather(logits)
+         return logits
+ 
++    def keep_head_in_bf12(self, lm_head: VocabParallelEmbedding) -> None:
++        """LAB: BF12 + CSR has the bits of a BF16 head in three quarters of its bytes,
++        and b12x multiplies any number of rows by it, so the BF16 one goes. Called when
++        the drafter has made its own heads of it, before the KV cache and the graphs."""
++        weight = getattr(lm_head, "weight", None)
++        if (
++            os.environ.get("VLLM_ML5_LM_HEAD_BF12", "0") != "1"
++            or not isinstance(
++                lm_head.quant_method,
++                (UnquantizedEmbeddingMethod, UnquantizedLinearMethod),
++            )
++            or weight is None
++            or weight.dtype != torch.bfloat16
++            or weight.shape[0] % 16
++            or weight.shape[1] % 128
++        ):
++            return
++        from b12x.gemm import bf12_csr_gemv as bf12
++
++        if not bf12.is_supported(weight.device):
++            return
++        packed = bf12.pack_bf12_csr_weight(weight.detach().contiguous())
++        for rows in range(8, 129, 8):
++            bf12.compile_bf12_csr_gemv(
++                *weight.shape,
++                rows,
++                self.head_dtype or weight.dtype,
++                exp_lut=packed.exp_lut,
++                device=weight.device,
++            )
++        lm_head._bf12_csr_weight, lm_head.weight = packed, None
++        logger.info(
++            "The lm_head (%d x %d) is in bit-exact BF12 + CSR only (outliers=%d).",
++            *packed.shape,
++            packed.nnz,
++        )
++
+     def _try_bf12_head(
+         self,
+         lm_head: VocabParallelEmbedding,
+@@ -146,69 +183,20 @@ class LogitsProcessor(PluggableLayer):
+         out_dtype: torch.dtype,
+     ) -> torch.Tensor | None:
+         """Bit-exact lossless BF12+CSR Tensor-Core GEMV for unquantized BF16 lm_head."""
+-        if os.environ.get("VLLM_ML5_LM_HEAD_BF12", "0") != "1":
+-            return None
+-        if hidden_states.dtype != torch.bfloat16 or not hidden_states.is_cuda:
+-            return None
+-        if out_dtype not in (torch.bfloat16, torch.float32):
++        packed = getattr(lm_head, "_bf12_csr_weight", None)
++        if packed is None:
+             return None
+-        if not isinstance(
+-            lm_head.quant_method, (UnquantizedEmbeddingMethod, UnquantizedLinearMethod)
+-        ):
+-            return None
+-        weight = getattr(lm_head, "weight", None)
+-        if not isinstance(weight, torch.Tensor) or weight.dtype != torch.bfloat16:
+-            return None
+-        flat = hidden_states.reshape(-1, hidden_states.shape[-1])
+-        m = int(flat.shape[0])
+-        if m == 0 or m > 128:
+-            return None
+-        n, k = int(weight.shape[0]), int(weight.shape[1])
+-        if n % 16 != 0 or k % 128 != 0:
+-            return None
+-        bf12_w = getattr(lm_head, "_bf12_csr_weight", None)
+-        if bf12_w is None:
+-            if torch.cuda.is_current_stream_capturing():
+-                return None
+-            from b12x.gemm import bf12_csr_gemv as bf12
+-
+-            if not bf12.is_supported(weight.device):
+-                return None
+-            bf12_w = bf12.pack_bf12_csr_weight(weight.contiguous())
+-            lm_head._bf12_csr_weight = bf12_w
+-            lm_head._bf12_compiled_dtypes = set()
+-            logger.info_once(
+-                "Packed lm_head (%d x %d) to bit-exact BF12+CSR (outliers=%d).",
+-                n,
+-                k,
+-                int(bf12_w.csr_col_val.numel()),
+-            )
+         from b12x.gemm import bf12_csr_gemv as bf12
+ 
+-        compiled_dtypes = getattr(lm_head, "_bf12_compiled_dtypes", None)
+-        if compiled_dtypes is not None and out_dtype not in compiled_dtypes:
+-            if torch.cuda.is_current_stream_capturing():
+-                return None
+-            for m_cap in range(8, 129, 8):
+-                bf12.compile_bf12_csr_gemv(
+-                    n,
+-                    k,
+-                    m_cap,
+-                    out_dtype,
+-                    exp_lut=bf12_w.exp_lut,
+-                    device=weight.device,
+-                )
+-            compiled_dtypes.add(out_dtype)
+-
+         logits = bf12.bf12_csr_gemv(
+-            flat.contiguous(),
+-            bf12_w,
++            hidden_states.reshape(-1, hidden_states.shape[-1]).contiguous(),
++            packed,
+             output_dtype=out_dtype,
+             specialize_lut=True,
+         )
+         if embedding_bias is not None:
+             logits = logits + embedding_bias.to(out_dtype)
+-        return logits.reshape(*hidden_states.shape[:-1], -1)
++        return logits.reshape(*hidden_states.shape[:-1], logits.shape[-1])
+ 
+     def _apply_head(
+         self,
+diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
+index 0912ccaad7df..9b0579616664 100644
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -475,6 +475,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+                             load_dummy_weights,
+                         )
+                     self.speculator.free_unused_weights(self.model)
++            # LAB: a Spark has no memory for two output heads, nor for what loading
++            # leaves in the allocator, once the KV cache and the graphs are there.
++            language_model = (
++                self.model.get_language_model()
++                if hasattr(self.model, "get_language_model")
++                else self.model
++            )
++            if hasattr(language_model, "logits_processor"):
++                language_model.logits_processor.keep_head_in_bf12(
++                    language_model.lm_head
++                )
++            gc.collect()
++            torch.accelerator.empty_cache()
+         time_after_load = time.perf_counter()
+ 
+         self.model_memory_usage = m.consumed_memory

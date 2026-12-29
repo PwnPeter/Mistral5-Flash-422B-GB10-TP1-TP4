@@ -1,0 +1,196 @@
+sparknet's one-shot ring4 all-reduce and all-gather for the TP group.
+
+SPARKNET_ROCE_TOPOLOGY=ring4 turns it on and it then replaces b12x's RoCE all-reduce,
+which stays available for comparison. Applies on top of the ring-s8 series.
+
+diff --git a/vllm/distributed/device_communicators/cuda_communicator.py b/vllm/distributed/device_communicators/cuda_communicator.py
+index df418b0ee50b..21e854f3378c 100644
+--- a/vllm/distributed/device_communicators/cuda_communicator.py
++++ b/vllm/distributed/device_communicators/cuda_communicator.py
+@@ -1,6 +1,8 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
++from typing import Any
++
+ import torch
+ from torch.distributed import ProcessGroup
+ 
+@@ -122,13 +124,22 @@ class CudaCommunicator(DeviceCommunicatorBase):
+         # LAB: see b12x_roce_all_reduce.py. Only the TP group, like the others.
+         from vllm.distributed.device_communicators import b12x_roce_all_reduce as roce
+ 
++        # LAB: sparknet_roce.py, when set, replaces it.
++        from vllm.distributed.device_communicators import sparknet_roce
++
+         self.roce_ar_comm: roce.B12xRoceAllReduce | None = None
+-        if (
+-            roce.ENABLED
+-            and self.world_size > 1
+-            and unique_name.split(":")[0] == "tp"
+-        ):
+-            self.roce_ar_comm = roce.B12xRoceAllReduce(self.cpu_group, self.device)
++        self.sparknet_comm: Any | None = None
++        if self.world_size > 1 and unique_name.split(":")[0] == "tp":
++            if sparknet_roce.ENABLED:
++                self.sparknet_comm = sparknet_roce.connect(
++                    self.cpu_group,
++                    self.device_group,
++                    self.device,
++                    self.ranks,
++                    self.pynccl_comm is not None and not self.pynccl_comm.disabled,
++                )
++            elif roce.ENABLED:
++                self.roce_ar_comm = roce.B12xRoceAllReduce(self.cpu_group, self.device)
+         self.aiter_ar_comm: AiterCustomAllreduce | None = None
+         self.use_aiter_ag_rs: bool = False
+         self.use_aiter_tp_all_gather: bool = False
+@@ -418,6 +429,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
+         return self.pynccl_comm is not None and not self.pynccl_comm.disabled
+ 
+     def all_reduce(self, input_):
++        sparknet_comm = self.sparknet_comm
++        if sparknet_comm is not None and sparknet_comm.should_custom_ar(input_):
++            return sparknet_comm.custom_all_reduce(input_)
+         fi_ar_comm = self.fi_ar_comm
+         use_fi_ar = (
+             fi_ar_comm is not None
+@@ -525,6 +539,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
+         # gather-before-GEMM uses dim=0 with tp-aligned (uniform) shards.
+         if dim < 0:
+             dim += input_.dim()
++        sparknet_comm = self.sparknet_comm
++        if sparknet_comm is not None and sparknet_comm.should_all_gather(input_, dim):
++            return sparknet_comm.all_gather(input_, dim)
+         if dim == 0 and should_nccl_symm_mem_ag_rs():
+             return self._all_gather_symm_mem(input_.contiguous())
+ 
+@@ -925,6 +942,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
+         if self.roce_ar_comm is not None:
+             self.roce_ar_comm.destroy()
+             self.roce_ar_comm = None
++        if self.sparknet_comm is not None:
++            self.sparknet_comm.close()
++            self.sparknet_comm = None
+         if self.fi_pcie_ipc_ar_comm is not None:
+             self.fi_pcie_ipc_ar_comm.destroy()
+             self.fi_pcie_ipc_ar_comm = None
+diff --git a/vllm/distributed/device_communicators/sparknet_roce.py b/vllm/distributed/device_communicators/sparknet_roce.py
+new file mode 100644
+index 000000000000..608405966e07
+--- /dev/null
++++ b/vllm/distributed/device_communicators/sparknet_roce.py
+@@ -0,0 +1,69 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""LAB: TP collectives over sparknet's one-shot RDMA, for Sparks cabled in a ring.
++
++Setting `SPARKNET_ROCE_TOPOLOGY` (`ring4` for four Sparks without a switch) routes
++the TP group's all-reduces and all-gathers to sparknet instead of b12x's RoCE
++all-reduce. The GPU kernel, the relay to the opposite corner and the size limits are
++sparknet's; this file only ties its lifetime to the worker's. A failed collective is
++fatal: it stops the GPU, and the next step reports the rank and port it waited for.
++"""
++
++import os
++from collections.abc import Sequence
++from typing import Any
++
++import torch
++from torch.distributed import ProcessGroup
++
++from vllm.distributed.parallel_state import in_the_same_node_as
++
++ENABLED = bool(os.environ.get("SPARKNET_ROCE_TOPOLOGY"))
++_WARMUP_TIMEOUT_MS = 900_000
++
++_comm: Any | None = None
++_serving_timeout_ms = 0
++
++
++def connect(
++    cpu_group: ProcessGroup,
++    device_group: ProcessGroup | None,
++    device: torch.device,
++    ranks: Sequence[int],
++    nccl_available: bool,
++) -> Any:
++    global _comm, _serving_timeout_ms
++    from sparknet.integration.vllm import SparknetOneShotAllReduce
++
++    comm = SparknetOneShotAllReduce(
++        group=cpu_group,
++        device_group=device_group,
++        device=device,
++        global_ranks=ranks,
++        nccl_available=nccl_available,
++        in_the_same_node=in_the_same_node_as(cpu_group, source_rank=0),
++    )
++    assert not comm.disabled, "SPARKNET_ROCE_TOPOLOGY is for ranks on different hosts"
++    # Until the warm-up ends each rank loads and compiles at its own pace, and a
++    # collective has to outwait the slowest.
++    _serving_timeout_ms = comm._runtime.timeout_ms
++    comm._runtime.set_timeout_ms(_WARMUP_TIMEOUT_MS)
++    _comm = comm
++    return comm
++
++
++def finish_warmup() -> None:
++    if _comm is not None:
++        from sparknet import oneshot
++
++        _comm._runtime.set_timeout_ms(_serving_timeout_ms)
++        oneshot.freeze_kernel_resolution("vLLM warm-up is complete")
++
++
++def start_step() -> None:
++    """Raise if the last step lost a peer, and wake the proxy that parked while idle."""
++    if _comm is not None:
++        from sparknet import oneshot
++
++        _comm.check_health()
++        oneshot.wake_proxies()
+diff --git a/vllm/distributed/parallel_state.py b/vllm/distributed/parallel_state.py
+index e0ab07baf6e5..3fff49b57fcf 100644
+--- a/vllm/distributed/parallel_state.py
++++ b/vllm/distributed/parallel_state.py
+@@ -721,7 +721,10 @@ class GroupCoordinator:
+                 if fi_pcie_ipc_ar_comm is not None:
+                     maybe_fi_pcie_ipc_context = fi_pcie_ipc_ar_comm.capture()
+                 roce_ar_comm = self.device_communicator.roce_ar_comm
+-                if roce_ar_comm is not None:
++                sparknet_comm = self.device_communicator.sparknet_comm
++                if sparknet_comm is not None:
++                    maybe_roce_context = sparknet_comm.capture(stream)
++                elif roce_ar_comm is not None:
+                     maybe_roce_context = roce_ar_comm.capture()
+ 
+             # Capture each group's own comm. A global lookup would double-capture
+diff --git a/vllm/v1/worker/gpu_worker.py b/vllm/v1/worker/gpu_worker.py
+index b5e1be62f3d3..81a0451dd307 100644
+--- a/vllm/v1/worker/gpu_worker.py
++++ b/vllm/v1/worker/gpu_worker.py
+@@ -32,6 +32,7 @@ from vllm.distributed import (
+     init_distributed_environment,
+     set_custom_all_reduce,
+ )
++from vllm.distributed.device_communicators import sparknet_roce
+ from vllm.distributed.ec_transfer import (
+     ensure_ec_transfer_initialized,
+     ensure_ec_transfer_shutdown,
+@@ -1329,6 +1330,7 @@ class Worker(WorkerBase):
+         # All warmup is done — start monitoring for unexpected JIT
+         # compilations that would cause latency spikes during inference.
+         self._maybe_activate_jit_monitor()
++        sparknet_roce.finish_warmup()
+ 
+         # Unfreeze and run GC (also frees cyclic garbage objects since init_device),
+         # then refreeze so that GC won't scan static objects (model weights, KV caches,
+@@ -1572,6 +1574,7 @@ class Worker(WorkerBase):
+     def execute_model(
+         self, scheduler_output: "SchedulerOutput"
+     ) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
++        sparknet_roce.start_step()
+         # Wait for the previous step's sends so this forward pass cannot
+         # overwrite buffers they are still reading.
+         if self._pp_transport is not None:

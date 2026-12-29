@@ -1,0 +1,390 @@
+Experts that are not all in memory, for one and two Sparks
+
+ml5_spark/pager.py holds the experts a layer uses most in slots and reads the others from the NVMe drive. b12x's
+kernels are unchanged: they get slot numbers for expert numbers, and -1 for what is not there, which they skip.
+With ML5_EXPERT_STORE unset, nothing here changes what runs.
+
+- mxfp4.py allocates as many experts as there are slots; ml5_spark/snapshot.py keeps vLLM from loading any.
+- b12x.py hands its prepared weights to the pager after loading, which fills them from the rank's pack. A step then
+  runs the same plan for the slots of the layer and for those that arrive while it runs; a prompt also runs one for
+  the 48 slots that all layers share, so plans and warm-up launches exist for both.
+- moe.py and model.py ask for the experts of a decode step at the start of the block. A shortcut MoE routes on what
+  the block starts with, so its experts are known before the attention is computed, and the drive reads meanwhile.
+
+diff --git a/vllm/model_executor/layers/fused_moe/b12x.py b/vllm/model_executor/layers/fused_moe/b12x.py
+index 7f42561f68e5..7c86da4fd6bb 100644
+--- a/vllm/model_executor/layers/fused_moe/b12x.py
++++ b/vllm/model_executor/layers/fused_moe/b12x.py
+@@ -6,6 +6,7 @@ from collections.abc import Iterable
+ from typing import Any
+ 
+ import torch
++from ml5_spark import pager
+ 
+ import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+ from vllm import envs
+@@ -312,8 +313,10 @@ class B12xExperts(mk.FusedMoEExpertsModular):
+         self._prepared_experts: Any | None = None
+         self._source_parameters_released = False
+         self._unit_scales: dict[torch.device, torch.Tensor] = {}
+-        self._plans: dict[tuple[int, int, MoEActivation, bool], Any] = {}
++        self._plans: dict[tuple[int, int, MoEActivation, bool, int], Any] = {}
+         self._apply_router_weight_on_input = False
++        # LAB: set when only some of the experts are in memory; see ml5_spark/pager.py.
++        self.paged: pager.Layer | None = None
+ 
+     def _unit_scale(self, device: torch.device, num_experts: int) -> torch.Tensor:
+         scale = self._unit_scales.get(device)
+@@ -540,6 +543,7 @@ class B12xExperts(mk.FusedMoEExpertsModular):
+                 "b12x MoE with compressed CSF scales does not support weight reloading"
+             )
+         self._source_parameters_released = False
++        shape = pager.share_waves(self, layer) if pager.pager() else None
+         self._refresh_quant_config(layer)
+         prepared = self._prepare_experts(
+             w1=layer.w13_weight,
+@@ -551,6 +555,8 @@ class B12xExperts(mk.FusedMoEExpertsModular):
+         discards_weights = prepared.plan.discards_source_parameters
+         if discards_weights or self._csf_scales:
+             self._release_source_parameters(layer, weights=discards_weights)
++        if shape is not None:
++            self.paged = pager.attach(layer, prepared, shape)
+         layer.b12x_warmup_provider = self
+ 
+     @staticmethod
+@@ -696,6 +702,12 @@ class B12xExperts(mk.FusedMoEExpertsModular):
+             )
+         return self._prepared_experts
+ 
++    def _all_prepared(self, tokens: int) -> list[Any]:
++        """Every set of weights that a step of so many tokens computes with."""
++        if self.paged is None or tokens <= pager.STEP_TOKENS:
++            return [self._prepared()]
++        return [self._prepared(), self.paged.pager.waves[0].prepared[self.paged.shape]]
++
+     def moe_problem_size(
+         self,
+         a1: torch.Tensor,
+@@ -723,14 +735,17 @@ class B12xExperts(mk.FusedMoEExpertsModular):
+         topk: int,
+         activation: MoEActivation,
+         apply_router_weight_on_input: bool = False,
++        prepared: Any | None = None,
+     ) -> Any:
+         fused_moe = _require_b12x_fused_moe()
+ 
++        prepared = self._prepared() if prepared is None else prepared
+         key = (
+             max(int(tokens), 1),
+             int(topk),
+             activation,
+             bool(apply_router_weight_on_input),
++            int(prepared.num_experts),
+         )
+         plan = self._plans.get(key)
+         if plan is not None:
+@@ -739,7 +754,6 @@ class B12xExperts(mk.FusedMoEExpertsModular):
+             raise RuntimeError("b12x MoE plans must be created before CUDA capture")
+ 
+         limit, alpha, beta = self._swiglu_params(activation)
+-        prepared = self._prepared()
+         plan = fused_moe.plan(
+             fused_moe.Caps(
+                 max_tokens=key[0],
+@@ -774,7 +788,12 @@ class B12xExperts(mk.FusedMoEExpertsModular):
+         limit, alpha, beta = self._swiglu_params(activation)
+ 
+         def compile() -> None:
+-            self.warmup_launches(layer, token_counts=token_counts)
++            by_weights: dict[int, tuple[Any, list[int]]] = {}
++            for tokens in token_counts:
++                for weights in self._all_prepared(tokens):
++                    by_weights.setdefault(id(weights), (weights, []))[1].append(tokens)
++            for weights, counts in by_weights.values():
++                self.warmup_launches(layer, token_counts=counts, prepared=weights)
+ 
+         return B12xWarmupUnit(
+             name="MoE",
+@@ -804,6 +823,7 @@ class B12xExperts(mk.FusedMoEExpertsModular):
+         layer: torch.nn.Module,
+         *,
+         token_counts: Iterable[int],
++        prepared: Any | None = None,
+     ) -> int:
+         """Compile one representative launch for every planned regime."""
+         activation = layer.activation
+@@ -811,7 +831,7 @@ class B12xExperts(mk.FusedMoEExpertsModular):
+         topk = int(self.moe_config.experts_per_token)
+         apply_router_weight_on_input = bool(layer.apply_router_weight_on_input)
+         limit, alpha, beta = self._swiglu_params(activation)
+-        prepared = self._prepared()
++        prepared = self._prepared() if prepared is None else prepared
+         device = prepared.w1_fp4.device
+         launch_tokens: dict[tuple[Any, ...], int] = {}
+         for tokens in sorted({int(count) for count in token_counts if int(count) > 0}):
+@@ -856,6 +876,7 @@ class B12xExperts(mk.FusedMoEExpertsModular):
+                 topk=topk,
+                 activation=activation,
+                 apply_router_weight_on_input=apply_router_weight_on_input,
++                prepared=prepared,
+             )
+             scratch = torch.empty(
+                 (_b12x_scratch_nbytes(plan),),
+@@ -886,16 +907,20 @@ class B12xExperts(mk.FusedMoEExpertsModular):
+         activation: MoEActivation,
+     ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
+         del N, global_num_experts, local_num_experts, expert_tokens_meta
+-        plan = self._plan(
+-            tokens=M,
+-            topk=topk,
+-            activation=activation,
+-            apply_router_weight_on_input=self._apply_router_weight_on_input,
++        nbytes = max(
++            _b12x_scratch_nbytes(
++                self._plan(
++                    tokens=M,
++                    topk=topk,
++                    activation=activation,
++                    apply_router_weight_on_input=self._apply_router_weight_on_input,
++                    prepared=prepared,
++                )
++            )
++            for prepared in self._all_prepared(M)
+         )
+         itemsize = self.moe_config.in_dtype.itemsize
+-        scratch_elements = max(
+-            1, (_b12x_scratch_nbytes(plan) + itemsize - 1) // itemsize
+-        )
++        scratch_elements = max(1, (nbytes + itemsize - 1) // itemsize)
+         return (0,), (scratch_elements,), (M, K)
+ 
+     def apply(
+@@ -924,27 +949,32 @@ class B12xExperts(mk.FusedMoEExpertsModular):
+             raise ValueError(
+                 "apply_router_weight_on_input does not match the prepared b12x MoE plan"
+             )
+-        prepared = self._prepared()
+         topk_ids = _normalize_topk_ids(topk_ids)
+         topk_weights = _normalize_topk_weights(topk_weights)
+-        plan = self._plan(
+-            tokens=int(hidden_states.shape[0]),
+-            topk=int(topk_ids.shape[1]),
+-            activation=activation,
+-            apply_router_weight_on_input=bool(apply_router_weight_on_input),
+-        )
+-        scratch = _workspace_as_b12x_scratch(workspace2, plan)
+-
+-        _run_b12x_moe_plan(
+-            plan=plan,
+-            scratch=scratch,
+-            hidden_states=hidden_states,
+-            prepared=prepared,
+-            topk_weights=topk_weights,
+-            topk_ids=topk_ids,
+-            output=output,
+-            unit_scale_contract=self._quant_mode == "w4a16",
+-        )
++
++        def run(prepared: Any, topk_ids: torch.Tensor, output: torch.Tensor) -> None:
++            plan = self._plan(
++                tokens=int(hidden_states.shape[0]),
++                topk=int(topk_ids.shape[1]),
++                activation=activation,
++                apply_router_weight_on_input=bool(apply_router_weight_on_input),
++                prepared=prepared,
++            )
++            _run_b12x_moe_plan(
++                plan=plan,
++                scratch=_workspace_as_b12x_scratch(workspace2, plan),
++                hidden_states=hidden_states,
++                prepared=prepared,
++                topk_weights=topk_weights,
++                topk_ids=topk_ids,
++                output=output,
++                unit_scale_contract=self._quant_mode == "w4a16",
++            )
++
++        if self.paged is None:
++            run(self._prepared(), topk_ids, output)
++        else:
++            self.paged.apply(run, topk_ids, output)
+ 
+     def moe_sum(self, input: torch.Tensor, output: torch.Tensor) -> None:
+         raise NotImplementedError("LoRA is not supported for B12xExperts")
+diff --git a/vllm/model_executor/layers/quantization/mxfp4.py b/vllm/model_executor/layers/quantization/mxfp4.py
+index dc202698aa51..19227e05a02a 100644
+--- a/vllm/model_executor/layers/quantization/mxfp4.py
++++ b/vllm/model_executor/layers/quantization/mxfp4.py
+@@ -6,6 +6,7 @@ from types import MethodType
+ from weakref import WeakMethod
+ 
+ import torch
++from ml5_spark import pager
+ 
+ from vllm import envs
+ from vllm.logger import init_logger
+@@ -673,13 +674,14 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
+         params_dtype: torch.dtype,
+         **extra_weight_attrs,
+     ):
+-        self.num_experts = num_experts
+         weight_dtype = torch.uint8
+         scale_dtype = torch.uint8
+         mxfp4_block = 32
+ 
+         layer.params_dtype = params_dtype
+         layer.num_experts = num_experts
++        # LAB: fewer when the others stay on the NVMe drive; see ml5_spark/pager.py.
++        num_experts = self.num_experts = pager.slots(num_experts)
+         self.intermediate_size = intermediate_size_per_partition
+         self.hidden_size = hidden_size
+         weight_loader = extra_weight_attrs.pop("weight_loader")
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/model.py b/vllm/models/mistral/mistral_large5/nvidia/model.py
+index 853888d22c57..747bc85f6af9 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/model.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/model.py
+@@ -446,6 +446,15 @@ class MistralLarge5DecoderLayer(nn.Module):
+         else:
+             normed, linear_input = block_input[0]
+ 
++        router_logits: torch.Tensor | None = None
++        if (
++            gather is None
++            and isinstance(self.mlp, MistralLatentMoE)
++            and self.mlp.asks_ahead
++        ):
++            assert block_input[1][0] is not None
++            router_logits = self.mlp.ask_for_experts(block_input[1][0])
++
+         if isinstance(self.self_attn, MistralGDPAttention):
+             assert normed is not None
+             mixer_output = self.self_attn(
+@@ -520,6 +529,7 @@ class MistralLarge5DecoderLayer(nn.Module):
+                     down_proj_input,
+                     scatter=scatter,
+                     gather_routed=gather if use_local_moe else None,
++                    router_logits=router_logits,
+                 )
+                 if scatter is not None:
+                     shared_output = maybe_scatter_sublayer(
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/moe.py b/vllm/models/mistral/mistral_large5/nvidia/moe.py
+index b31efcc8f950..765f55601142 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/moe.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/moe.py
+@@ -8,6 +8,7 @@ from functools import partial
+ from typing import Literal, assert_never
+ 
+ import torch
++from ml5_spark import pager
+ from torch import nn
+ from transformers import PreTrainedConfig
+ 
+@@ -107,6 +108,26 @@ direct_register_custom_op(
+     fake_impl=_ml5_shared_experts_join_fake,
+ )
+ 
++# LAB: the MoEs whose experts are not all in memory; see ml5_spark/pager.py.
++_PAGED_MOES: dict[int, "MistralLatentMoE"] = {}
++
++
++def _ml5_ask_for_experts(router_logits: torch.Tensor, moe_id: int) -> torch.Tensor:
++    moe = _PAGED_MOES[moe_id]
++    if router_logits.shape[0] <= pager.STEP_TOKENS:
++        moe.routed = moe.routing_function(
++            router_logits, router_logits, moe.experts_per_token, True
++        )
++        pager.layer(moe.experts_name).ask(moe.routed[1])
++    return router_logits
++
++
++direct_register_custom_op(
++    op_name="ml5_ask_for_experts",
++    op_func=_ml5_ask_for_experts,
++    fake_impl=lambda router_logits, moe_id: torch.empty_like(router_logits),
++)
++
+ RouterBiasSpace = Literal["logit", "score"]
+ 
+ _INT64_MIN = tl.constexpr(-(2**63))
+@@ -374,6 +395,17 @@ class MistralLatentMoE(nn.Module):
+             assert bias_space == "score", f"{bias_space=} needs sigmoid scores"
+             score_bias, routing_function = self.router_biases, None
+ 
++        self.experts_name = f"{prefix}.experts"
++        self.experts_per_token = config.num_experts_per_tok
++        self.routing_function = routing_function
++        self.routed: tuple[torch.Tensor, torch.Tensor] | None = None
++        # A shortcut MoE routes on what the block starts with, so its experts can be
++        # asked for before the block's attention.
++        self.asks_ahead = pager.pager() is not None and has_shortcut
++        if self.asks_ahead:
++            _PAGED_MOES[id(self)] = self
++            routing_function = self._routing_asked_for
++
+         self.experts = FusedMoEFactory(
+             num_experts=num_experts,
+             top_k=config.num_experts_per_tok,
+@@ -410,12 +442,22 @@ class MistralLatentMoE(nn.Module):
+                 torch.cuda.Event(enable_timing=False),
+             )
+ 
++    def ask_for_experts(self, router_input: torch.Tensor) -> torch.Tensor:
++        """Have the experts of these tokens read. Returns the router's logits, for `forward`."""
++        router_logits, _ = self.gate(router_input)
++        return torch.ops.vllm.ml5_ask_for_experts(router_logits, id(self))
++
++    def _routing_asked_for(self, **routing) -> tuple[torch.Tensor, torch.Tensor]:
++        routed, self.routed = self.routed, None
++        return self.routing_function(**routing) if routed is None else routed
++
+     def forward(
+         self,
+         ffn_input: torch.Tensor | QuantizedActivation,
+         router_input: torch.Tensor,
+         down_proj_input: torch.Tensor | QuantizedActivation,
+         *,
++        router_logits: torch.Tensor | None = None,
+         scatter: Callable[[torch.Tensor], torch.Tensor] | None = None,
+         gather_routed: Callable[[torch.Tensor], torch.Tensor] | None = None,
+     ) -> tuple[torch.Tensor | None, torch.Tensor]:
+@@ -426,7 +468,8 @@ class MistralLatentMoE(nn.Module):
+             routed_input, _ = self.routed_expert_down_proj(down_proj_input)
+             routed_input = gather_routed(routed_input)
+         else:
+-            router_logits, _ = self.gate(router_input)
++            if router_logits is None:
++                router_logits, _ = self.gate(router_input)
+             routed_input, _ = self.routed_expert_down_proj(down_proj_input)
+         routed_output = self.experts(routed_input, router_logits)
+         if (
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/prefetch.py b/vllm/models/mistral/mistral_large5/nvidia/prefetch.py
+index ce681a13479a..72877bbfe1ee 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/prefetch.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/prefetch.py
+@@ -44,17 +44,20 @@ def _linear_weight(linear: nn.Module) -> torch.Tensor:
+ 
+ def _mixer_weights(layer: nn.Module) -> Sequence[torch.Tensor]:
+     attn = layer.self_attn
+-    return [
+-        _linear_weight(
+-            attn.wqkv_gate if layer.spec.is_linear_attention else attn.qkv_proj
+-        )
+-    ]
++    mixer = _linear_weight(
++        attn.wqkv_gate if layer.spec.is_linear_attention else attn.qkv_proj
++    )
++    # An MoE whose experts are on the NVMe drive routes before the mixer.
++    if getattr(layer.mlp, "asks_ahead", False):
++        return [layer.mlp.gate.weight, mixer]
++    return [mixer]
+ 
+ 
+ def _ffn_weights(layer: nn.Module) -> Sequence[torch.Tensor]:
+     mlp = layer.mlp
+     if layer.spec.is_moe:
+-        return [mlp.gate.weight, _linear_weight(mlp.routed_expert_down_proj)]
++        down_proj = _linear_weight(mlp.routed_expert_down_proj)
++        return [down_proj] if mlp.asks_ahead else [mlp.gate.weight, down_proj]
+     return [_linear_weight(mlp.w1)]
+ 
+ 

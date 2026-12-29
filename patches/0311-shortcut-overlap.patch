@@ -1,0 +1,207 @@
+LAB: in a prompt's step, an MoE routes while the mixer before it is summed.
+
+A shortcut MoE's router and the projection to its experts' width take the input of the block, not what its mixer makes
+of it. They are 7.5% of what a prompt costs to compute, and used to wait for the mixer's all-reduce. Now one op launches
+them on the side stream and has the all-reduce run meanwhile. The Astra engine of Wave 1 does this in every step; here
+it does so where nothing better hides the all-reduce:
+
+- a step of at most 64 tokens is bound by memory, and reads its next weights into the L2 cache instead;
+- in a step that is cut in two (0304), the other half computes meanwhile;
+- with experts on a drive (0306), the router has run before the mixer.
+
+What remains are prompts of up to 2,048 tokens, and all of them if the cut is switched off.
+VLLM_ML5_OVERLAP_SHORTCUT=0 switches this off.
+
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/model.py b/vllm/models/mistral/mistral_large5/nvidia/model.py
+index 747bc85f6af9..eee5832f7cae 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/model.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/model.py
+@@ -90,6 +90,7 @@ from vllm.models.mistral.mistral_large5.nvidia.indexer import (
+ )
+ from vllm.models.mistral.mistral_large5.nvidia.mlp import ClampedReLU2FeedForward
+ from vllm.models.mistral.mistral_large5.nvidia.moe import MistralLatentMoE
++from vllm.models.mistral.mistral_large5.nvidia import prefetch
+ from vllm.models.mistral.mistral_large5.nvidia.prefetch import (
+     ENABLED as PREFETCH_ENABLED,
+ )
+@@ -447,6 +448,7 @@ class MistralLarge5DecoderLayer(nn.Module):
+             normed, linear_input = block_input[0]
+ 
+         router_logits: torch.Tensor | None = None
++        routed_input: torch.Tensor | None = None
+         if (
+             gather is None
+             and isinstance(self.mlp, MistralLatentMoE)
+@@ -462,7 +464,25 @@ class MistralLarge5DecoderLayer(nn.Module):
+             )
+         else:
+             mixer_output = self.self_attn(linear_input, normed_hidden_states=normed)
+-        if windows is not None:
++        if (
++            windows is not None
++            and prefetch.OVERLAP_SHORTCUT
++            and isinstance(self.mlp, MistralLatentMoE)
++            and not self.mlp.asks_ahead
++        ):
++            assert block_input[1][0] is not None
++            down = block_input[1][1]
++            quantized = isinstance(down, QuantizedActivation)
++            mixer_output, router_logits, routed_input = (
++                torch.ops.vllm.ml5_shortcut_all_reduce(
++                    mixer_output,
++                    block_input[1][0],
++                    down.data if quantized else down,
++                    down.scale if quantized else None,
++                    windows[0],
++                )
++            )
++        elif windows is not None:
+             mixer_output = torch.ops.vllm.ml5_prefetch_all_reduce(
+                 mixer_output, windows[0]
+             )
+@@ -530,6 +550,7 @@ class MistralLarge5DecoderLayer(nn.Module):
+                     scatter=scatter,
+                     gather_routed=gather if use_local_moe else None,
+                     router_logits=router_logits,
++                    routed_input=routed_input,
+                 )
+                 if scatter is not None:
+                     shared_output = maybe_scatter_sublayer(
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/moe.py b/vllm/models/mistral/mistral_large5/nvidia/moe.py
+index 765f55601142..89a121055929 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/moe.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/moe.py
+@@ -458,6 +458,7 @@ class MistralLatentMoE(nn.Module):
+         down_proj_input: torch.Tensor | QuantizedActivation,
+         *,
+         router_logits: torch.Tensor | None = None,
++        routed_input: torch.Tensor | None = None,
+         scatter: Callable[[torch.Tensor], torch.Tensor] | None = None,
+         gather_routed: Callable[[torch.Tensor], torch.Tensor] | None = None,
+     ) -> tuple[torch.Tensor | None, torch.Tensor]:
+@@ -470,7 +471,8 @@ class MistralLatentMoE(nn.Module):
+         else:
+             if router_logits is None:
+                 router_logits, _ = self.gate(router_input)
+-            routed_input, _ = self.routed_expert_down_proj(down_proj_input)
++            if routed_input is None:
++                routed_input, _ = self.routed_expert_down_proj(down_proj_input)
+         routed_output = self.experts(routed_input, router_logits)
+         if (
+             self._overlap_shared_experts
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/prefetch.py b/vllm/models/mistral/mistral_large5/nvidia/prefetch.py
+index 72877bbfe1ee..5a0668d36926 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/prefetch.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/prefetch.py
+@@ -8,8 +8,13 @@ Between two Sparks an all-reduce leaves the memory bus idle for tens of microsec
+ one op that first launches, on a side stream, an L2 prefetch of the weights read next.
+ The op of the last all-reduce joins the side stream, by when the last prefetch is long
+ done: a CUDA graph must not end with a stream that was forked and never joined.
++
++A prompt's step is bound by compute instead. There, with `VLLM_ML5_OVERLAP_SHORTCUT=1`,
++the all-reduce of a mixer hides work of the MoE after it: the router and the projection
++to the experts' width take what the block started with (an idea of the Astra engine's).
+ """
+ 
++import os
+ from collections.abc import Callable, Sequence
+ from functools import partial
+ 
+@@ -20,9 +25,13 @@ from torch import nn
+ from vllm.config.compilation import CUDAGraphMode
+ from vllm.distributed import tensor_model_parallel_all_reduce
+ from vllm.forward_context import get_forward_context
++from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
++from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
+ from vllm.utils.torch_utils import current_stream, direct_register_custom_op
++from vllm.v1.worker.ubatching import dbo_enabled
+ 
+ ENABLED = sm121.PREFETCH_BYTES > 0
++OVERLAP_SHORTCUT = os.environ.get("VLLM_ML5_OVERLAP_SHORTCUT", "0") == "1"
+ # Beyond this, kernels are bound by compute and the prefetch only takes L2 from them.
+ MAX_ROWS = 64
+ 
+@@ -30,11 +39,13 @@ Weights = Callable[[], Sequence[torch.Tensor]]
+ 
+ 
+ class _Side:
+-    """The side stream, and the weights each window reads ahead (None: join)."""
++    """The side stream, the weights each window reads ahead (None: join), and the
++    block's feed-forward network."""
+ 
+     stream: torch.cuda.Stream | None = None
+     pending = False
+     windows: list[Weights | None] = []
++    mlps: list[nn.Module | None] = []
+ 
+ 
+ def _linear_weight(linear: nn.Module) -> torch.Tensor:
+@@ -64,7 +75,7 @@ def _ffn_weights(layer: nn.Module) -> Sequence[torch.Tensor]:
+ def attach_windows(layers: Sequence[nn.Module]) -> None:
+     """Give each layer the window of its mixer's all-reduce and, if any, its FFN's."""
+     _Side.stream = torch.cuda.Stream()
+-    _Side.windows = []
++    _Side.windows, _Side.mlps = [], []
+     for layer, following in zip(layers, [*layers[1:], None], strict=True):
+         next_mixer = None if following is None else partial(_mixer_weights, following)
+         ahead = (
+@@ -74,6 +85,7 @@ def attach_windows(layers: Sequence[nn.Module]) -> None:
+         )
+         layer.prefetch_windows = [len(_Side.windows) + i for i in range(len(ahead))]
+         _Side.windows += ahead
++        _Side.mlps += [layer.mlp] * len(ahead)
+ 
+ 
+ def _prefetch_all_reduce(x: torch.Tensor, window: int) -> torch.Tensor:
+@@ -101,3 +113,51 @@ direct_register_custom_op(
+     op_func=_prefetch_all_reduce,
+     fake_impl=lambda x, window: torch.empty_like(x),
+ )
++
++
++def _shortcut_all_reduce(
++    mixer: torch.Tensor,
++    shortcut: torch.Tensor,
++    down: torch.Tensor,
++    scale: torch.Tensor | None,
++    window: int,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++    """The all-reduce of a mixer whose block has an MoE, and what the MoE makes of the
++    block's input: the router's logits, and the rows for its experts."""
++    moe, side, main = _Side.mlps[window], _Side.stream, current_stream()
++    assert moe is not None and side is not None
++    rows = (
++        down
++        if scale is None
++        else QuantizedActivation(down, scale, shortcut.dtype, down.shape, kMxfp8Dynamic)
++    )
++    # In a step that is cut in two, the other half computes during the all-reduce.
++    if mixer.shape[0] <= MAX_ROWS or dbo_enabled():
++        mixer = _prefetch_all_reduce(mixer, window)
++        return mixer, moe.gate(shortcut)[0], moe.routed_expert_down_proj(rows)[0]
++    side.wait_stream(main)
++    with torch.cuda.stream(side):
++        logits = moe.gate(shortcut)[0]
++        latent = moe.routed_expert_down_proj(rows)[0]
++    mixer = tensor_model_parallel_all_reduce(mixer)
++    main.wait_stream(side)
++    # Their memory is the side stream's: it must not reuse it before `main` is done.
++    logits.record_stream(main)
++    latent.record_stream(main)
++    return mixer, logits, latent
++
++
++def _shortcut_all_reduce_shapes(mixer, shortcut, down, scale, window):
++    moe, rows = _Side.mlps[window], shortcut.shape[0]
++    return (
++        torch.empty_like(mixer),
++        shortcut.new_empty((rows, moe.gate.output_size), dtype=torch.float32),
++        shortcut.new_empty((rows, moe.routed_expert_down_proj.output_size)),
++    )
++
++
++direct_register_custom_op(
++    op_name="ml5_shortcut_all_reduce",
++    op_func=_shortcut_all_reduce,
++    fake_impl=_shortcut_all_reduce_shapes,
++)

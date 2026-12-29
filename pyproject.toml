@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ml5-spark"
+version = "7.0.0"
+description = "Mistral 5 Flash on one to four DGX Sparks without a switch: CUDA kernels, draft depth, rank snapshots and experts on the drive for vLLM"
+requires-python = ">=3.12"
+license = "Apache-2.0"
+
+[project.entry-points."vllm.general_plugins"]
+ml5_snapshot = "ml5_spark.snapshot:register"
+
+[tool.setuptools]
+packages = ["ml5_spark", "astra_stream"]
+
+[tool.setuptools.package-data]
+ml5_spark = ["libml5_sm121.so", "libml5_strands.so", "libml5_pager.so"]

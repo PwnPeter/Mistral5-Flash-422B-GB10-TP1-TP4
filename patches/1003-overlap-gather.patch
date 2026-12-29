@@ -1,0 +1,57 @@
+--- a/vllm/models/mistral/mistral_large5/nvidia/model.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/model.py
+@@ -544,23 +544,28 @@
+                 reduce_update=reduce_update,
+                 reduce_window=fused_window,
+             )
++            gather_routed = gather if local is not None and local.local_moe else None
+             if gather is not None:
+                 normed_ffn = stored_normed(ffn_result)
+-                ffn_input: torch.Tensor | QuantizedActivation = (
+-                    gather_mxfp8(normed_ffn, num_tokens)
+-                    if local is not None and local.mxfp8_ffn
+-                    else gather(normed_ffn)
+-                )
++                ffn_input: torch.Tensor | QuantizedActivation
++                if local is None or not local.mxfp8_ffn:
++                    ffn_input = gather(normed_ffn)
++                elif _OVERLAP_GATHER and gather_routed is not None and routed_input is not None:
++                    from ml5_spark.spatial import gather_moe
++
++                    ffn_input, routed_input = gather_moe(
++                        normed_ffn, num_tokens, routed_input, gather_routed, prefetch._Side.stream
++                    )
++                    gather_routed = None
++                else:
++                    ffn_input = gather_mxfp8(normed_ffn, num_tokens)
+             else:
+                 ffn_input = ffn_result[1]
+             connection = self.ffn_wide_residual
+             if isinstance(self.mlp, MistralLatentMoE):
+-                use_local_moe = (
+-                    gather is not None and local is not None and local.local_moe
+-                )
+                 if gather is not None:
+                     shortcut = stored_normed(block_input[1])
+-                    if not use_local_moe:
++                    if local is None or not local.local_moe:
+                         shortcut = gather(shortcut)
+                     down_proj_input: torch.Tensor | QuantizedActivation = shortcut
+                 else:
+@@ -572,7 +577,7 @@
+                     shortcut,
+                     down_proj_input,
+                     scatter=scatter,
+-                    gather_routed=gather if use_local_moe else None,
++                    gather_routed=gather_routed,
+                     router_logits=router_logits,
+                     routed_input=routed_input,
+                 )
+@@ -808,6 +813,7 @@
+
+ # LAB: VLLM_ML5_TRUNK=mxfp8 serves a BF16-trunk checkpoint (Flash) with the layers
+ # that Nano ships in MXFP8 converted while loading.
++_OVERLAP_GATHER = os.environ.get("VLLM_ML5_OVERLAP_GATHER") == "1"
+ _TRUNK_TO_MXFP8 = os.environ.get("VLLM_ML5_TRUNK", "") == "mxfp8"
+ # VLLM_ML5_GDP=mxfp8 also converts the GDP (linear attention) projections, which
+ # Mistral keeps in BF16 in both models: see gdp.py. VLLM_ML5_LATENT=mxfp8 does the

@@ -1,0 +1,45 @@
+--- a/vllm/models/mistral/mistral_large5/nvidia/prefetch.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/prefetch.py
+@@ -181,19 +181,25 @@
+     if dbo_enabled() or (mixer.shape[0] <= MAX_ROWS and not tight):
+         mixer = _prefetch_all_reduce(mixer, window)
+         return mixer, project(moe.gate, shortcut), moe.routed_expert_down_proj(rows)[0]
+-    return project_beside(tensor_model_parallel_all_reduce, mixer, moe, shortcut, rows)
+-
+-
+-def project_beside(reduce, mixer, moe, shortcut, rows):
+-    """Launch the RoCE doorbell first on main, then run router and latent projections on side."""
++    return project_beside(
++        tensor_model_parallel_all_reduce, mixer, moe, shortcut, rows,
++        project_first=tight and mixer.shape[0] > 4,
++    )
++
++
++def project_beside(reduce, mixer, moe, shortcut, rows, *, project_first=False):
++    """Issue projections first on wider decode graphs, doorbell first at C1 and prefill."""
+     side, main = _Side.stream, current_stream()
+     assert side is not None
+     side.wait_stream(main)
+     try:
+-        result = reduce(mixer)
++        if not project_first:
++            result = reduce(mixer)
+         with torch.cuda.stream(side):
+             logits = project(moe.gate, shortcut)
+             latent = moe.routed_expert_down_proj(rows)[0]
++        if project_first:
++            result = reduce(mixer)
+     finally:
+         main.wait_stream(side)
+     logits.record_stream(main)
+--- a/vllm/models/mistral/mistral_large5/nvidia/model.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/model.py
+@@ -567,6 +567,7 @@
+             if fused_shortcut:
+                 result, router_logits, routed_input = prefetch.project_beside(
+-                    read_ffn, update, self.mlp, block_input[1][0], down
++                    read_ffn, update, self.mlp, block_input[1][0], down,
++                    project_first=num_tokens > 4,
+                 )
+             else:
+                 result = read_ffn(update)

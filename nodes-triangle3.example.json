@@ -1,0 +1,78 @@
+{
+  "schema_version": 1,
+  "ssh_user": "spark",
+  "nodes": [
+    {
+      "name": "spark-node-a",
+      "rank": 0,
+      "management_ip": "198.18.180.1",
+      "transfer_host": "spark-a-fabric",
+      "head": true,
+      "roce_gid_index": 3,
+      "roce_peer_hcas": {
+        "1": [
+          "rocep1s0f0",
+          "roceP2p1s0f0"
+        ],
+        "2": [
+          "rocep1s0f1",
+          "roceP2p1s0f1"
+        ]
+      },
+      "roce_subnets": {
+        "rocep1s0f0": "198.18.180.0/24",
+        "roceP2p1s0f0": "198.18.181.0/24",
+        "rocep1s0f1": "198.18.186.0/24",
+        "roceP2p1s0f1": "198.18.187.0/24"
+      }
+    },
+    {
+      "name": "spark-node-b",
+      "rank": 1,
+      "management_ip": "198.18.182.2",
+      "transfer_host": "spark-b-fabric",
+      "head": false,
+      "roce_gid_index": 3,
+      "roce_peer_hcas": {
+        "0": [
+          "rocep1s0f1",
+          "roceP2p1s0f1"
+        ],
+        "2": [
+          "rocep1s0f0",
+          "roceP2p1s0f0"
+        ]
+      },
+      "roce_subnets": {
+        "rocep1s0f0": "198.18.182.0/24",
+        "roceP2p1s0f0": "198.18.183.0/24",
+        "rocep1s0f1": "198.18.180.0/24",
+        "roceP2p1s0f1": "198.18.181.0/24"
+      }
+    },
+    {
+      "name": "spark-node-d",
+      "rank": 2,
+      "management_ip": "198.18.186.3",
+      "transfer_host": "spark-d-fabric",
+      "head": false,
+      "roce_gid_index": 3,
+      "roce_peer_hcas": {
+        "1": [
+          "rocep1s0f1",
+          "roceP2p1s0f1"
+        ],
+        "0": [
+          "rocep1s0f0",
+          "roceP2p1s0f0"
+        ]
+      },
+      "roce_subnets": {
+        "rocep1s0f0": "198.18.186.0/24",
+        "roceP2p1s0f0": "198.18.187.0/24",
+        "rocep1s0f1": "198.18.182.0/24",
+        "roceP2p1s0f1": "198.18.183.0/24"
+      }
+    }
+  ]
+}

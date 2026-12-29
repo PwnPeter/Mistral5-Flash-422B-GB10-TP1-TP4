@@ -1,0 +1,142 @@
+Measure the index crossover inside the 16K to 64K gap. Gather up to four spans in one launch without a row map.
+
+--- a/vllm/model_executor/kernels/attention/dsa/b12x_index.py
++++ b/vllm/model_executor/kernels/attention/dsa/b12x_index.py
+@@ -20,7 +20,7 @@
+ PAGE, DIM, PADDED_HEADS = 64, 128, 32
+ MIN_ROWS = 512  # queries: each SM takes 16 at a time, and fewer would leave many idle
+ ROWS = 1536  # of the trial: two rounds on each of 48 SMs
+-LONG = (8192, 16384, 65536)  # the numbers of keys of the trial
++LONG = (8192, 16384, 24576, 49152, 65536)  # the numbers of keys of the trial
+ 
+ 
+ @functools.cache
+--- a/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa.py
+@@ -640,11 +640,14 @@
+         (workspace,) = current_workspace_manager().get_simultaneous(self.workspace_spec)
+         for chunk in prefill.chunks:
+             if (self.dequantize_rows is triton_sparse_mqa_fp8_gather_bf16
+-                    and chunk.block_table.shape[0] == 1
++                    and 1 <= chunk.block_table.shape[0] <= 4
+                     and chunk.block_table.stride(1) == 1):
++                single = chunk.block_table.shape[0] == 1
+                 chunk_kv = triton_sparse_mqa_fp8_gather_bf16(
+-                    kv, chunk.block_table[0], workspace[: chunk.num_rows],
++                    kv, chunk.block_table[0] if single else chunk.block_table,
++                    workspace[: chunk.num_rows],
+                     page_size=page_size, page_stride=block_stride_rows,
++                    starts=None if single else chunk.workspace_starts,
+                 )
+             else:
+                 if chunk.rows is None:
+--- a/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa_triton.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa_triton.py
+@@ -672,8 +672,8 @@
+ 
+ 
+ @triton.jit(
+-    do_not_specialize=["s_kv", "num_rows"],
+-    do_not_specialize_on_alignment=["rows_ptr"],
++    do_not_specialize=["s_kv", "num_rows", "requests", "page_pitch"],
++    do_not_specialize_on_alignment=["rows_ptr", "starts_ptr"],
+ )
+ def _gather_mqa_fp8_rows_kernel(
+     kv_fp8_ptr: tl.tensor,
+@@ -681,6 +681,9 @@
+     kv_row_stride: tl.tensor,
+     s_kv: tl.tensor,
+     rows_ptr: tl.tensor,
++    starts_ptr: tl.tensor,
++    requests: tl.tensor,
++    page_pitch: tl.tensor,
+     PAGE: tl.constexpr,
+     PAGE_STRIDE: tl.constexpr,
+     num_rows: tl.tensor,
+@@ -692,8 +695,16 @@
+     if row >= num_rows:
+         return
+     if PAGE:
+-        page = tl.load(rows_ptr + row // PAGE)
+-        idx = page.to(tl.int64) * PAGE_STRIDE + row % PAGE
++        pos = row
++        req = tl.full((), 0, tl.int64)
++        if starts_ptr is not None:
++            # At most four ordered spans. Request zero starts at zero.
++            for i in tl.static_range(1, 4):
++                start = tl.load(starts_ptr + i, mask=i < requests, other=2147483647)
++                pos = tl.where(row >= start, row - start, pos)
++                req = tl.where(row >= start, i, req)
++        page = tl.load(rows_ptr + req * page_pitch + pos // PAGE)
++        idx = page.to(tl.int64) * PAGE_STRIDE + pos % PAGE
+     else:
+         idx = tl.load(rows_ptr + row)
+     valid = (idx >= 0) & (idx < s_kv)
+@@ -1046,6 +1057,7 @@
+     *,
+     page_size: int = 0,
+     page_stride: int = 0,
++    starts: torch.Tensor | None = None,
+ ) -> torch.Tensor:
+     """Dequantize selected 528-byte FP8 sparse MQA rows into BF16 `[K | V]`
+     rows, writing zeros for row indices outside `[0, kv.shape[0])`."""
+@@ -1057,12 +1069,15 @@
+         f"Expected 4-byte aligned FP8 kv with contiguous rows, got "
+         f"ptr%4={kv.data_ptr() % 4} and strides {kv.stride()}"
+     )
+-    assert rows.ndim == 1 and rows.dtype == torch.int32 and rows.stride(-1) == 1, (
+-        f"Expected contiguous 1D int32 rows, got {rows.dtype} shape "
+-        f"{tuple(rows.shape)} strides {rows.stride()}"
+-    )
++    assert rows.dtype == torch.int32 and rows.stride(-1) == 1
++    if starts is None:
++        assert rows.ndim == 1
++    else:
++        assert page_size and rows.ndim == 2 and 2 <= rows.shape[0] <= 4
++        assert starts.shape == (rows.shape[0],) and starts.dtype == torch.int32
++        assert starts.is_contiguous() and starts.device == rows.device == kv.device
+     if page_size:
+-        # Single contiguous logical span. Read a page ID per CTA directly.
++        # Read a page ID per CTA, including padded block tables.
+         assert out is not None and 0 < page_size <= page_stride
+         assert out.shape[0] <= rows.numel() * page_size
+         num_rows = out.shape[0]
+@@ -1088,6 +1103,9 @@
+         kv.stride(0),
+         kv.shape[0],
+         rows,
++        starts,
++        rows.shape[0] if starts is not None else 1,
++        rows.stride(0) if starts is not None else 0,
+         page_size,
+         page_stride,
+         num_rows,
+--- a/vllm/model_executor/warmup/kernel_warmup.py
++++ b/vllm/model_executor/warmup/kernel_warmup.py
+@@ -325,6 +325,7 @@
+         )
+         from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa_triton import (
+             triton_sparse_mqa_fp8_fwd,
++            triton_sparse_mqa_fp8_gather_bf16,
+             triton_sparse_mqa_fwd,
+         )
+     except Exception:
+@@ -354,6 +355,18 @@
+         kv_fp8 = torch.zeros(
+             (256, 1, FP8_ROW_BYTES), dtype=torch.uint8, device=device
+         )
++        cache = sample_mod.attn.kv_cache
++        if cache.ndim == 4 and cache.dtype == torch.uint8:
++            from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa import flat_kv_row_view
++
++            page = cache.shape[2]
++            _, stride = flat_kv_row_view(cache[:, 0], page)
++            table = torch.zeros((4, 16), device=device, dtype=torch.int32)
++            offsets = torch.arange(4, device=device, dtype=torch.int32) * 2
++            for ids, starts in ((table[0], None), (table, offsets)):
++                triton_sparse_mqa_fp8_gather_bf16(
++                    kv_fp8, ids, kv_bf16[:8], page_size=page, page_stride=stride, starts=starts
++                )
+         indices = torch.zeros((4, 1, 128), dtype=torch.int32, device=device)
+         topk_len = torch.full((4,), 128, dtype=torch.int32, device=device)
+         for num_splits in (1, 2, 4, 8, 16):

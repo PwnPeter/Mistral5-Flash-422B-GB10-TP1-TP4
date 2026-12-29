@@ -1,0 +1,49 @@
+Track F W1. Post exact paged prefill routes before the mixer and fork shared work early.
+
+--- a/vllm/models/mistral/mistral_large5/nvidia/moe.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/moe.py
+@@ -120,11 +120,17 @@
+
+ def _ml5_ask_for_experts(router_logits: torch.Tensor, moe_id: int) -> torch.Tensor:
+     moe = _PAGED_MOES[moe_id]
+-    if router_logits.shape[0] <= pager.STEP_TOKENS:
++    # A microbatch can yield to another forward on the very same layer.
++    # Route those locally in apply, where no pending top-k can be overwritten.
++    if not dbo_enabled():
+         moe.routed = moe.routing_function(
+             router_logits, router_logits, moe.experts_per_token, True
+         )
+-        pager.layer(moe.experts_name).ask(moe.routed[1])
++        layer = pager.layer(moe.experts_name)
++        if router_logits.shape[0] <= pager.STEP_TOKENS:
++            layer.ask(moe.routed[1])
++        else:
++            layer.prefetch(moe.routed[1])
+     return router_logits
+
+
+@@ -516,6 +522,13 @@
+                 router_logits = project(self.gate, router_input)
+             if routed_input is None:
+                 routed_input, _ = self.routed_expert_down_proj(down_proj_input)
++        early = None
++        if overlap_shared and self.asks_ahead and isinstance(ffn_input, torch.Tensor):
++            # Shortcut top-k is already posted. Shared experts can run during
++            # resident GEMMs and NVMe service, before the routed reduction.
++            early = torch.ops.vllm.ml5_shared_experts_fork(
++                ffn_input, routed_input, id(self)
++            )
+         if callable(ffn_input):
+             # LocalRouting fires once, after the top-k collective. The caller
+             # retains the local rows through the shared stream's join.
+@@ -541,7 +554,9 @@
+             routed_output = self.experts(routed_input, router_logits)
+         if overlap_shared:
+             # SP is eager. Its activation can carry two tensors, outside the op schema.
+-            if first is not None or isinstance(ffn_input, QuantizedActivation):
++            if early is not None:
++                tok, dependency = early, ffn_input
++            elif first is not None or isinstance(ffn_input, QuantizedActivation):
+                 tok = _finish_shared(ffn_input, routed_output, id(self), first)
+                 dependency = ffn_input if isinstance(ffn_input, torch.Tensor) else ffn_input.data
+             else:

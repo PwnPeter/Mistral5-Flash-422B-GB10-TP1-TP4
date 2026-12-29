@@ -1,0 +1,82 @@
+All ranks use the same NCCL transport, though each node chooses alone.
+
+NCCL's long transfers between three Sparks on two cables need net-sircl's relays on every node. A node that lacks
+them starts with NCCL_NET=Socket, and the others must follow: NCCL does not check, and would hang. The ranks meet at
+the TCP store that torch would open anyway, before the first process group.
+
+diff --git a/vllm/distributed/device_communicators/sparknet_roce.py b/vllm/distributed/device_communicators/sparknet_roce.py
+index 608405966e07..ce65acecf2c3 100644
+--- a/vllm/distributed/device_communicators/sparknet_roce.py
++++ b/vllm/distributed/device_communicators/sparknet_roce.py
+@@ -7,16 +7,23 @@ the TP group's all-reduces and all-gathers to sparknet instead of b12x's RoCE
+ all-reduce. The GPU kernel, the relay to the opposite corner and the size limits are
+ sparknet's; this file only ties its lifetime to the worker's. A failed collective is
+ fatal: it stops the GPU, and the next step reports the rank and port it waited for.
++
++Everything else is NCCL's. Between three Sparks on two cables it needs net-sircl's relays.
+ """
+ 
+ import os
+ from collections.abc import Sequence
++from datetime import timedelta
+ from typing import Any
+ 
+ import torch
+-from torch.distributed import ProcessGroup
++from torch.distributed import ProcessGroup, Store
+ 
+ from vllm.distributed.parallel_state import in_the_same_node_as
++from vllm.distributed.utils import create_tcp_store
++from vllm.logger import init_logger
++
++logger = init_logger(__name__)
+ 
+ ENABLED = bool(os.environ.get("SPARKNET_ROCE_TOPOLOGY"))
+ _WARMUP_TIMEOUT_MS = 900_000
+@@ -25,6 +32,29 @@ _comm: Any | None = None
+ _serving_timeout_ms = 0
+ 
+ 
++def agree_on_nccl_net(
++    ip: str, port: int, rank: int, world_size: int, timeout: timedelta
++) -> Store | None:
++    """Each node knows whether it has net-sircl's relays (`NCCL_NET`), and nothing of
++    the others. Unless all have them, all ranks use TCP. Returns the store they met at."""
++    if os.environ.get("NCCL_NET") not in ("sircl", "Socket"):
++        return None
++    store = create_tcp_store(
++        ip,
++        port,
++        world_size=world_size,
++        is_master=rank == 0,
++        timeout=timeout,
++        multi_tenant=True,
++    )
++    store.set(f"nccl_net/{rank}", os.environ["NCCL_NET"])
++    nets = [store.get(f"nccl_net/{r}").decode() for r in range(world_size)]
++    if len({*nets}) > 1:
++        logger.warning("NCCL uses TCP: not every rank has relays (%s)", nets)
++        os.environ.update(NCCL_NET="Socket", NCCL_NET_PLUGIN="none")
++    return store
++
++
+ def connect(
+     cpu_group: ProcessGroup,
+     device_group: ProcessGroup | None,
+diff --git a/vllm/distributed/parallel_state.py b/vllm/distributed/parallel_state.py
+index 3fff49b57fcf..c493b9ba0b51 100644
+--- a/vllm/distributed/parallel_state.py
++++ b/vllm/distributed/parallel_state.py
+@@ -1979,6 +1979,12 @@ def init_distributed_environment(
+             ip = parallel_config.master_addr
+             port = parallel_config.master_port
+             distributed_init_method = get_distributed_init_method(ip, port)
++            # LAB: NCCL may start with the group, and must be told how to send before.
++            from vllm.distributed.device_communicators import sparknet_roce
++
++            world_pg_store = sparknet_roce.agree_on_nccl_net(
++                ip, port, rank, world_size, timeout or default_pg_timeout
++            )
+         else:
+             ip = parallel_config.data_parallel_master_ip
+             if (

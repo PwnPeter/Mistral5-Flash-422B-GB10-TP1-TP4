@@ -1,0 +1,423 @@
+Mistral Large 5 on any number of tensor-parallel ranks, three included.
+
+Three divides neither the 32 attention heads, the 40 GDP heads, the 22,528 and 7,168 neurons nor the
+262,144 tokens. The model now rounds each of them up to what the ranks can share equally: 33 and 42 heads,
+22,656 and 7,296 neurons (whole 128-neuron tiles), 262,272 tokens. The units this adds are silent. The
+loader gives them zero output weights, so they add exactly nothing to the sums across ranks.
+
+The vision encoder's 16 heads are not worth padding: each rank then runs the whole encoder, which is
+what vLLM's own rule for such encoders does.
+
+Nothing changes for one, two and four ranks. tests/test_equivalence.py compares all four, bit for bit.
+
+diff --git a/vllm/config/model.py b/vllm/config/model.py
+index f536931b51ff..8c60e1486c66 100644
+--- a/vllm/config/model.py
++++ b/vllm/config/model.py
+@@ -1714,7 +1714,12 @@ class ModelConfig:
+ 
+         total_num_attention_heads = self.model_arch_config.total_num_attention_heads
+         tensor_parallel_size = parallel_config.tensor_parallel_size
+-        if total_num_attention_heads % tensor_parallel_size != 0:
++        # Mistral Large 5 adds silent heads where the split leaves a remainder
++        # (`even_split` in mistral_large5/nvidia/mlp.py).
++        if (
++            total_num_attention_heads % tensor_parallel_size != 0
++            and not self.architecture.startswith("MistralLarge5")
++        ):
+             raise ValueError(
+                 f"Total number of attention heads ({total_num_attention_heads})"
+                 " must be divisible by tensor parallel size "
+diff --git a/vllm/model_executor/layers/fused_moe/config.py b/vllm/model_executor/layers/fused_moe/config.py
+index 625327d1b10a..e1552d76e21a 100644
+--- a/vllm/model_executor/layers/fused_moe/config.py
++++ b/vllm/model_executor/layers/fused_moe/config.py
+@@ -22,7 +22,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
+ )
+ from vllm.platforms import current_platform
+ from vllm.utils.import_utils import get_triton_kernels_version
+-from vllm.utils.math_utils import cdiv
++from vllm.utils.math_utils import cdiv, round_up
+ 
+ if TYPE_CHECKING:
+     from vllm.model_executor.layers.fused_moe.modular_kernel import (
+@@ -1440,8 +1440,15 @@ class FusedMoEConfig:
+         from vllm._aiter_ops import rocm_aiter_ops
+ 
+         tp_size = self.moe_parallel_config.tp_size
+-        assert self.intermediate_size % tp_size == 0
+-        self.intermediate_size_per_partition = self.intermediate_size // tp_size
++        if self.intermediate_size % tp_size == 0:
++            self.intermediate_size_per_partition = self.intermediate_size // tp_size
++        else:
++            # Whole 128-neuron tiles for each rank. The checkpoint's neurons run out
++            # on the last rank; its remaining rows and columns are zero.
++            self.tp_shard_with_padding = True
++            self.intermediate_size_per_partition = round_up(
++                cdiv(self.intermediate_size, tp_size), 128
++            )
+ 
+         if self.dp_size > 1:
+             logger.debug_once(
+diff --git a/vllm/model_executor/models/pixtral.py b/vllm/model_executor/models/pixtral.py
+index f7f95053b961..74854a2abcc5 100644
+--- a/vllm/model_executor/models/pixtral.py
++++ b/vllm/model_executor/models/pixtral.py
+@@ -1258,7 +1258,7 @@ class VisionTransformer(nn.Module):
+     ):
+         super().__init__()
+         self.args = args
+-        disable_tp = is_vit_use_data_parallel()
++        disable_tp = is_vit_use_data_parallel(args.num_attention_heads)
+         self.patch_conv = Conv2dLayer(
+             in_channels=args.num_channels,
+             out_channels=args.hidden_size,
+@@ -1336,7 +1336,7 @@ class VisionTransformer(nn.Module):
+                 self.attn_backend,
+                 self.args.hidden_size,
+                 1
+-                if is_vit_use_data_parallel()
++                if is_vit_use_data_parallel(self.args.num_attention_heads)
+                 else get_tensor_model_parallel_world_size(),
+                 device,
+                 num_sequences=num_sequences,
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/gdp.py b/vllm/models/mistral/mistral_large5/nvidia/gdp.py
+index a6bcb2e9ae1f..b922d4a2199c 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/gdp.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/gdp.py
+@@ -58,6 +58,7 @@ from vllm.models.mistral.mistral_large5.nvidia.gdp_decode_prep import (
+ from vllm.models.mistral.mistral_large5.nvidia.gdp_log_decay import (
+     bounded_log_decay,
+ )
++from vllm.models.mistral.mistral_large5.nvidia.mlp import even_split
+ from vllm.models.mistral.mistral_large5.nvidia.sp_residual import call_row_parallel
+ from vllm.platforms import current_platform
+ from vllm.third_party.flash_linear_attention.ops import (
+@@ -821,8 +822,9 @@ class MistralGDPAttention(GatedDeltaNetAttention):
+         config = vllm_config.model_config.hf_text_config
+         super().__init__(config, vllm_config, prefix)
+         self.config = config
+-        self.num_k_heads = config.linear_num_key_heads
+-        self.num_v_heads = config.linear_num_value_heads
++        tp_size = get_tensor_model_parallel_world_size()
++        self.num_k_heads = even_split(config.linear_num_key_heads, tp_size)
++        self.num_v_heads = even_split(config.linear_num_value_heads, tp_size)
+         self.head_k_dim = config.linear_key_head_dim
+         self.head_v_dim = config.linear_value_head_dim
+         self.conv_kernel_size = config.linear_conv_kernel_dim
+@@ -830,7 +832,6 @@ class MistralGDPAttention(GatedDeltaNetAttention):
+         self.decay_lower_bound = config.linear_decay_lower_bound
+         self.max_num_seqs = vllm_config.scheduler_config.max_num_seqs
+ 
+-        tp_size = get_tensor_model_parallel_world_size()
+         self.local_k_heads = self.num_k_heads // tp_size
+         self.local_v_heads = self.num_v_heads // tp_size
+         self.prefills_in_cudnn = (
+@@ -1000,8 +1001,12 @@ class MistralGDPAttention(GatedDeltaNetAttention):
+         states. The convolution runs over q and the num_householder keys and values
+         of each token, and keeps `num_spec` more inputs so that a speculative step
+         can roll back to its accepted prefix."""
+-        key_dim = config.linear_num_key_heads * config.linear_key_head_dim
+-        value_dim = config.linear_num_value_heads * config.linear_value_head_dim
++        num_v_heads = even_split(config.linear_num_value_heads, tp_size)
++        key_dim = (
++            even_split(config.linear_num_key_heads, tp_size)
++            * config.linear_key_head_dim
++        )
++        value_dim = num_v_heads * config.linear_value_head_dim
+         conv_dim = key_dim + config.linear_num_householder * (key_dim + value_dim)
+         conv_len = config.linear_conv_kernel_dim - 1 + num_spec
+         if is_conv_state_dim_first():
+@@ -1009,7 +1014,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
+         else:
+             conv_shape = (conv_len, conv_dim // tp_size)
+         recurrent_shape = (
+-            config.linear_num_value_heads // tp_size,
++            num_v_heads // tp_size,
+             config.linear_value_head_dim,
+             config.linear_key_head_dim,
+         )
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/mlp.py b/vllm/models/mistral/mistral_large5/nvidia/mlp.py
+index 673d377c88fc..c7b590b55f2d 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/mlp.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/mlp.py
+@@ -5,15 +5,27 @@
+ import torch
+ from torch import nn
+ 
++from vllm.distributed import get_tensor_model_parallel_world_size
+ from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+ from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear
+ from vllm.model_executor.layers.quantization import QuantizationConfig
+ from vllm.models.mistral.mistral_large5.nvidia.sp_residual import call_row_parallel
+ from vllm.platforms import current_platform
+ from vllm.triton_utils import tl, tldevice, triton
++from vllm.utils.math_utils import round_up
+ from vllm.utils.torch_utils import direct_register_custom_op
+ 
+ 
++def even_split(size: int, tp_size: int, unit: int = 1) -> int:
++    """`size`, or if `tp_size` ranks cannot share it equally the next size that gives
++    each the same number of whole units: heads, or 128-neuron kernel tiles.
++
++    The heads and neurons this adds compute, but never reach an output:
++    `prepare_ml5_weights` gives them their weights.
++    """
++    return size if size % tp_size == 0 else round_up(size, unit * tp_size)
++
++
+ @triton.jit
+ def _clamped_relu2_kernel(
+     x_ptr: tl.tensor,
+@@ -129,6 +141,9 @@ class ClampedReLU2FeedForward(nn.Module):
+     ) -> None:
+         super().__init__()
+         self.clamp_scale = clamp_scale
++        intermediate_size = even_split(
++            intermediate_size, get_tensor_model_parallel_world_size(), 128
++        )
+         self.w1 = ColumnParallelLinear(
+             hidden_size,
+             intermediate_size,
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/model.py b/vllm/models/mistral/mistral_large5/nvidia/model.py
+index a3ed8cafff0c..853888d22c57 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/model.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/model.py
+@@ -16,6 +16,7 @@ linear-attention, MoE, and quantization stacks:
+ - Multimodal Pixtral wrapper (`MistralLarge5ForConditionalGeneration`).
+ """
+ 
++import math
+ import os
+ from collections.abc import Callable, Iterable, Sequence
+ from typing import ClassVar, cast
+@@ -29,11 +30,17 @@ from vllm.compilation.decorators import support_torch_compile
+ from vllm.config import VllmConfig
+ from vllm.distributed import (
+     get_pp_group,
++    get_tensor_model_parallel_world_size,
+     tensor_model_parallel_all_reduce,
+ )
+ from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+ from vllm.model_executor.layers.layernorm import RMSNorm
+-from vllm.model_executor.layers.linear import LinearBase
++from vllm.model_executor.layers.linear import (
++    ColumnParallelLinear,
++    LinearBase,
++    QKVParallelLinear,
++    RowParallelLinear,
++)
+ from vllm.model_executor.layers.logits_processor import LogitsProcessor
+ from vllm.model_executor.layers.mamba.mamba_utils import (
+     MambaStateCopyFunc,
+@@ -43,6 +50,7 @@ from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+     MXFP8_VALUE_DTYPE,
+ )
+ from vllm.model_executor.layers.vocab_parallel_embedding import (
++    DEFAULT_VOCAB_PADDING_SIZE,
+     ParallelLMHead,
+     VocabParallelEmbedding,
+ )
+@@ -564,6 +572,7 @@ class MistralLarge5Model(nn.Module):
+             self.embed_tokens = VocabParallelEmbedding(
+                 config.vocab_size,
+                 config.hidden_size,
++                padding_size=vocab_padding_size(),
+                 prefix=maybe_prefix(prefix, "embed_tokens"),
+             )
+         else:
+@@ -741,6 +750,9 @@ _TRUNK_TO_MXFP8 = os.environ.get("VLLM_ML5_TRUNK", "") == "mxfp8"
+ # Mistral keeps in BF16 in both models: see gdp.py. VLLM_ML5_LATENT=mxfp8 does the
+ # same for the latent projections around the routed experts: see moe.py.
+ _LATENT_PROJECTIONS = ("routed_expert_down_proj", "routed_expert_up_proj")
++_NOT_AN_OUTPUT = re.compile(
++    r"self_attn\.(w[qk]|wo_gate|w_decay|w_beta|[qkv]_conv1d|o_norm|A_log|dt_bias)\b"
++)
+ 
+ 
+ def _mxfp8_weight_scale(weight: torch.Tensor) -> torch.Tensor:
+@@ -777,14 +789,59 @@ def _trace_load(count: int, name: str) -> None:
+     )
+ 
+ 
++def vocab_padding_size() -> int:
++    """Pads the vocabulary so that the TP ranks can share it equally."""
++    return math.lcm(DEFAULT_VOCAB_PADDING_SIZE, get_tensor_model_parallel_world_size())
++
++
++def _split_sizes(
++    root: nn.Module, packed_modules_mapping: dict[str, list[str]]
++) -> dict[str, tuple[int, int]]:
++    """The dimension along which TP splits each weight, and its size in the model.
++    That is more than the checkpoint's where `even_split` added heads or neurons."""
++    sizes: dict[str, tuple[int, int]] = {}
++    for name, module in root.named_modules():
++        parent, dot, leaf = name.rpartition(".")
++        if isinstance(module, MistralGDPAttention):
++            sizes[f"{name}.A_log"] = sizes[f"{name}.dt_bias"] = 0, module.num_v_heads
++            sizes[f"{name}.o_norm.weight"] = 0, module.output_dim
++        elif isinstance(module, RowParallelLinear):
++            sizes[f"{name}.weight"] = 1, module.input_size
++        elif isinstance(module, ColumnParallelLinear):
++            outputs = getattr(module, "output_sizes", [module.output_size])
++            if isinstance(module, QKVParallelLinear):
++                outputs = outputs[:1]  # every rank has the one KV head
++            for shard, size in zip(packed_modules_mapping.get(leaf, [leaf]), outputs):
++                sizes[f"{parent}{dot}{shard}.weight"] = 0, size
++    return sizes
++
++
++def _with_silent_units(
++    name: str, weight: torch.Tensor, dim: int, size: int
++) -> torch.Tensor:
++    """`weight` with zeros for the units that `even_split` added. Of an added head
++    only the values and the output columns are zero, and the rest repeats real
++    heads: the GDP kernels divide by the length of the queries and keys."""
++    missing = size - weight.shape[dim]
++    if missing == 0:
++        return weight
++    if _NOT_AN_OUTPUT.search(name):
++        added = weight.narrow(dim, 0, missing)
++    else:
++        added = weight.new_zeros(*weight.shape[:dim], missing, *weight.shape[dim + 1 :])
++    return torch.cat((weight, added), dim)
++
++
+ def prepare_ml5_weights(
+     root: nn.Module,
+     packed_modules_mapping: dict[str, list[str]],
+     weights: Iterable[tuple[str, torch.Tensor]],
+     map_name: Callable[[str], str | None],
+ ) -> Iterable[tuple[str, torch.Tensor]]:
+-    """Map checkpoint names and quantize the weights of MXFP8 layers, which are
+-    stored in BF16 next to their `qscale_weight`."""
++    """Map checkpoint names, pad what the TP ranks could not share equally, and
++    quantize the weights of MXFP8 layers, which are stored in BF16 next to their
++    `qscale_weight`."""
++    split_sizes = _split_sizes(root, packed_modules_mapping)
+     mxfp8_layers: set[str] = set()
+     gdp_layers: set[str] = set()  # MXFP8 layers of which no checkpoint has scales
+     for name, module in root.named_modules():
+@@ -804,6 +861,8 @@ def prepare_ml5_weights(
+         mapped_name = map_name(raw_name)
+         if mapped_name is None:
+             continue
++        if mapped_name in split_sizes:
++            tensor = _with_silent_units(mapped_name, tensor, *split_sizes[mapped_name])
+         layer, _, leaf = mapped_name.rpartition(".")
+         if layer not in mxfp8_layers:
+             yield mapped_name, tensor
+@@ -855,6 +914,7 @@ class MistralLarge5ForCausalLM(
+             self.lm_head = ParallelLMHead(
+                 config.vocab_size,
+                 config.hidden_size,
++                padding_size=vocab_padding_size(),
+                 quant_config=self.quant_config,
+                 prefix=maybe_prefix(prefix, "lm_head"),
+             )
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/mtp.py b/vllm/models/mistral/mistral_large5/nvidia/mtp.py
+index b3c39b884423..6a5f32cdc047 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/mtp.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/mtp.py
+@@ -13,6 +13,7 @@ from transformers import PreTrainedConfig
+ 
+ from vllm.compilation.decorators import support_torch_compile
+ from vllm.config import VllmConfig
++from vllm.distributed import get_tensor_model_parallel_world_size
+ from vllm.model_executor.layers.layernorm import RMSNorm
+ from vllm.model_executor.layers.linear import RowParallelLinear
+ from vllm.model_executor.layers.logits_processor import LogitsProcessor
+@@ -32,10 +33,14 @@ from vllm.model_executor.models.utils import (
+     get_draft_quant_config,
+     maybe_prefix,
+ )
+-from vllm.models.mistral.mistral_large5.nvidia.mlp import ClampedReLU2FeedForward
++from vllm.models.mistral.mistral_large5.nvidia.mlp import (
++    ClampedReLU2FeedForward,
++    even_split,
++)
+ from vllm.models.mistral.mistral_large5.nvidia.model import (
+     _map_ml5_layer_subname,
+     prepare_ml5_weights,
++    vocab_padding_size,
+ )
+ from vllm.models.mistral.mistral_large5.nvidia.moe import MistralLatentMoE
+ from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa import (
+@@ -82,17 +87,18 @@ def _shard_eagle_inputs(
+     tp_rank: int,
+     tp_size: int,
+ ) -> torch.Tensor:
+-    """Slice `[inputs_embeds, hidden_states]` for this TP rank without a full cat."""
++    """Slice `[inputs_embeds, hidden_states]` for this TP rank without a full cat.
++    Zeros follow it where the split leaves a remainder."""
+     hidden_size = inputs_embeds.shape[-1]
+-    total_size = 2 * hidden_size
+-    assert total_size % tp_size == 0, f"{total_size=} not divisible by {tp_size=}"
+-    shard_size = total_size // tp_size
++    shard_size = even_split(2 * hidden_size, tp_size, 128) // tp_size
+     start = tp_rank * shard_size
+     end = start + shard_size
+     if end <= hidden_size:
+         return inputs_embeds[..., start:end]
+     if start >= hidden_size:
+-        return hidden_states[..., start - hidden_size : end - hidden_size]
++        shard = hidden_states[..., start - hidden_size : end - hidden_size]
++        missing = shard_size - shard.shape[-1]
++        return nn.functional.pad(shard, (0, missing)) if missing else shard
+     return torch.cat(
+         (inputs_embeds[..., start:], hidden_states[..., : end - hidden_size]), dim=-1
+     )
+@@ -219,6 +225,7 @@ class MistralLarge5MTPModel(nn.Module):
+         self.embed_tokens = VocabParallelEmbedding(
+             config.vocab_size,
+             hidden_size,
++            padding_size=vocab_padding_size(),
+             prefix=maybe_prefix(prefix, "embed_tokens"),
+         )
+ 
+@@ -232,7 +239,7 @@ class MistralLarge5MTPModel(nn.Module):
+             raise ValueError(f"Unsupported ML5 MTP norm_strategy={norm_strategy!r}")
+ 
+         self.eagle_linear = MistralLarge5MTPInputProjection(
+-            hidden_size * 2,
++            even_split(hidden_size * 2, get_tensor_model_parallel_world_size(), 128),
+             hidden_size,
+             bias=False,
+             input_is_parallel=True,
+@@ -352,6 +359,7 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
+         self.lm_head = ParallelLMHead(
+             draft_hf_config.vocab_size,
+             draft_hf_config.hidden_size,
++            padding_size=vocab_padding_size(),
+             quant_config=None,
+             prefix=maybe_prefix(prefix, "lm_head"),
+         )
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa.py b/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa.py
+index e978566aecd6..c7585e1b85ac 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa.py
+@@ -37,12 +37,14 @@ from transformers import PreTrainedConfig
+ from vllm import _custom_ops as ops
+ from vllm.config import VllmConfig, get_current_vllm_config
+ from vllm.config.cache import CacheDType
++from vllm.distributed import get_tensor_model_parallel_world_size
+ from vllm.distributed.parallel_state import get_dcp_group
+ from vllm.logger import init_logger
+ from vllm.model_executor.layers.attention import Attention
+ from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+ from vllm.model_executor.layers.linear import QKVParallelLinear, RowParallelLinear
+ from vllm.models.mistral.mistral_large5.nvidia.indexer import MistralLarge5Indexer
++from vllm.models.mistral.mistral_large5.nvidia.mlp import even_split
+ from vllm.models.mistral.mistral_large5.nvidia.sp_residual import call_row_parallel
+ from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa_fp8_cache import (
+     FP8_ROW_BYTES,
+@@ -736,6 +738,9 @@ class MistralSparseMQAAttention(nn.Module):
+         total_num_kv_heads = config.num_key_value_heads
+         head_dim = getattr(config, "head_dim", hidden_size // total_num_heads)
+         v_head_dim = getattr(config, "v_head_dim", None) or head_dim
++        total_num_heads = even_split(
++            total_num_heads, get_tensor_model_parallel_world_size()
++        )
+ 
+         self.qkv_proj = QKVParallelLinear(
+             hidden_size,

@@ -1,0 +1,63 @@
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -2043,6 +2043,8 @@
+                 len(num_scheduled_tokens)
+             ]
+             if self.depth_controller is not None:
++                if len(scheduled_new_reqs) == len(num_scheduled_tokens):
++                    self.depth_controller.new_batch()
+                 num_spec_tokens_to_schedule = self.depth_controller.choose(
+                     num_spec_tokens_to_schedule, len(num_scheduled_tokens)
+                 )
+@@ -2748,8 +2750,15 @@
+             model_runner_output.prompt_token_id_logprobs_dict
+         )
+         num_scheduled_tokens = scheduler_output.num_scheduled_tokens
+-        if self.depth_controller is not None and num_scheduled_tokens:
+-            self.depth_controller.finished([*num_scheduled_tokens.values()])
++        if self.depth_controller is not None:
++            # Price a steady decode, excluding prefills and changes of draft depth.
++            k = scheduler_output.num_spec_tokens_to_schedule
++            drafts = scheduler_output.scheduled_spec_decode_tokens
++            steady = len(drafts) == len(num_scheduled_tokens) and all(
++                len(drafts.get(r, ())) == k and n == k + 1
++                for r, n in num_scheduled_tokens.items()
++            )
++            self.depth_controller.finished(list(num_scheduled_tokens.values()) if steady else [])
+         num_drafted_tokens_per_req = model_runner_output.num_drafted_tokens_per_req
+         num_verified_tokens_per_req = model_runner_output.num_verified_tokens_per_req
+         pooler_outputs = model_runner_output.pooler_output
+@@ -2868,8 +2877,8 @@
+                     num_draft_tokens = num_verified = len(scheduled_spec_token_ids)
+                 num_sampled = self.num_sampled_tokens_per_step
+                 num_accepted = max(len(generated_token_ids) - num_sampled, 0)
+-                if self.depth_controller is not None:
+-                    self.depth_controller.observe(num_draft_tokens, num_accepted)
++                if self.depth_controller is not None and not output_is_stale:
++                    self.depth_controller.observe(num_verified, num_accepted)
+                 num_rejected = len(scheduled_spec_token_ids) - num_accepted
+                 # Rejections roll back num_computed_tokens (and, under async
+                 # scheduling, num_output_placeholders, which covers the spec
+--- a/vllm/v1/engine/core.py
++++ b/vllm/v1/engine/core.py
+@@ -1916,6 +1916,20 @@
+                 with get_watch_dog().disable():
+                     req = self.input_queue.get(block=block)
+                 self._handle_client_request(*req)
++                if (block and req[0] == EngineCoreRequestType.ADD
++                        and os.getenv("VLLM_ML5_BATCH_SHORT") == "1"
++                        and req[1][0].num_prompt_tokens < 2048
++                        and req[1][0].max_tokens > 1 and self.has_work()):
++                    # Only the first arrival on an idle engine opens a single window.
++                    deadline = time.monotonic() + 0.003
++                    for _ in range(3):
++                        remaining = deadline - time.monotonic()
++                        if remaining <= 0 or not self.is_running():
++                            break
++                        other = self.input_queue.get(timeout=remaining)
++                        self._handle_client_request(*other)
++                        if other[0] != EngineCoreRequestType.ADD:
++                            break
+             except queue.Empty:
+                 break
+             if not block:

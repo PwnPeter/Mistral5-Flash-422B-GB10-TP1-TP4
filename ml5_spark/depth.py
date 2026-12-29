@@ -1,0 +1,288 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Pick the number of MTP drafts for the next step from how recent drafts fared and what they cost.
+
+Each draft makes a step about 12–14% longer under the resident priors. Prose accepts the third a quarter of the time, which does not pay for
+it; code and JSON often do. With several users, or experts on a drive, prose may not even pay for the second. How much longer
+a step really gets depends on the number of Sparks and users and on how many experts their texts share, so every depth is
+timed as it is used. The verification stays exact, because the depth depends only on steps already decoded, never on the
+drafts it applies to.
+
+VLLM_ML5_ADAPTIVE_DEPTH=1    use it; it chooses from one draft up to what vLLM's own schedule,
+                             `num_speculative_tokens_per_batch_size`, has for the number of requests.
+VLLM_ML5_DEPTH_COST=0.19     step time of one more draft, relative to a two-draft step, until both have been timed.
+VLLM_ML5_LONG_DEPTH_COST     separate third-draft prior for four long resident prompts (0 disables).
+VLLM_ML5_MIN_DEPTH=2         avoid single-draft graphs.
+VLLM_ML5_LANE_DEPTH=1        keep histories by active request and respect the same floor on every lane.
+VLLM_ML5_PACKED_VERIFY=1     check fewer drafts on weak lanes when the measured cost warrants it.
+VLLM_ML5_TP1_TRIALS=0       stay at one on TP1. With 1, trial two and conditionally three at C1.
+VLLM_ML5_DEPTH_EXPLORE=256   every so many steps, run each depth for a few steps in a row (0, the default, never).
+
+Paged ranks sample only missing or stale prices, on separate clocks by concurrency.
+Resident ranks keep their two-draft floor and learn from accepted work, with forced trials opt-in.
+Standalone promotion requires a completed pair of timing windows and a 3% yield/time advantage.
+"""
+
+from __future__ import annotations
+
+import os
+from collections import deque
+from collections.abc import Iterable
+from dataclasses import dataclass
+from statistics import median
+from time import perf_counter
+
+ENABLED = os.environ.get("VLLM_ML5_ADAPTIVE_DEPTH", "0") == "1"
+DEPTH_COST = float(os.environ.get("VLLM_ML5_DEPTH_COST", "0.19"))
+LONG_COST = float(os.environ.get("VLLM_ML5_LONG_DEPTH_COST", "0"))
+LANES = os.environ.get("VLLM_ML5_LANE_DEPTH") == "1"
+PACKED = os.environ.get("VLLM_ML5_PACKED_VERIFY") == "1"
+MIN_DEPTH = int(os.environ.get("VLLM_ML5_MIN_DEPTH", "1"))
+if MIN_DEPTH not in (1, 2):
+    raise ValueError("VLLM_ML5_MIN_DEPTH must be 1 or 2")
+EXPLORE = int(os.environ.get("VLLM_ML5_DEPTH_EXPLORE", "0"))
+TP1_TRIALS = os.environ.get("VLLM_ML5_TP1_TRIALS")
+if TP1_TRIALS not in (None, "0", "1"):
+    raise ValueError("VLLM_ML5_TP1_TRIALS must be 0 or 1")
+_BURST = 3  # steps of one depth in a row: the first starts the clock, the other two are timed
+if EXPLORE and EXPLORE < 4 * _BURST:
+    raise ValueError(f"VLLM_ML5_DEPTH_EXPLORE must be 0 or at least {4 * _BURST}")
+_MEMORY = 32  # verified drafts, and timed steps, that the estimates look back on: about a second for one user
+
+
+def _disagree(samples: deque[float]) -> bool:
+    return max(samples[0], samples[1]) > 1.5 * min(samples[0], samples[1])
+
+
+def choices(most: int) -> range:
+    """What a step may draft where vLLM's schedule has ``most``. Each of these needs its CUDA graphs."""
+    return range(min(most, MIN_DEPTH), most + 1)
+
+
+@dataclass
+class _Acceptance:
+    first: float = 0.72
+    again: float = 0.56
+    third: float | None = None
+
+    def observe(self, num_drafted: int, num_accepted: int, memory: int) -> None:
+        if num_drafted:
+            self.first += ((num_accepted >= 1) - self.first) / memory
+        if num_accepted:
+            # A single draft says nothing about a second. Until that is tried, it is as likely as the first one makes it on average.
+            again = num_accepted >= 2 if num_drafted >= 2 else self.first**1.8
+            self.again += (again - self.again) / memory
+        # A third proposal is observed only when both predecessors survived.
+        # Age stale evidence back toward the prior when text or depth changes.
+        if num_drafted >= 3 and num_accepted >= 2:
+            if self.third is None:
+                self.third = self.again
+            self.third += ((num_accepted >= 3) - self.third) / memory
+        elif self.third is not None:
+            self.third += (self.again - self.third) / (2 * memory)
+
+    def tokens_per_step(self, depth: int) -> float:
+        if depth == 3 and self.third is not None:
+            return 1 + self.first * (1 + self.again * (1 + self.third))
+        return 1 + sum(self.first * self.again**k for k in range(depth))
+
+
+class DepthController(_Acceptance):
+    def __init__(self, schedule: Iterable[int], cost: float = DEPTH_COST) -> None:
+        self.depths = choices(max(schedule))
+        self.cost = cost
+        self.seconds: dict[tuple[int, int], float] = {}
+        self.long_seconds: dict[tuple[int, int], float] = {}
+        self.samples: dict[tuple[int, int], int] = {}
+        self.paged = bool(os.environ.get("ML5_EXPERT_STORE")) or TP1_TRIALS is not None
+        self.timed: dict[tuple[int, int], int] = {}
+        self.recent: dict[tuple[int, int], deque[float]] = {}
+        self.clocks: dict[int, int] = {}
+        self.bursts: dict[int, tuple[int, int, int]] = {}
+        self.attempted: dict[tuple[int, int], int] = {}
+        self.steps = 0  # finished, for exploring; kept across batches like the prices
+        self.new_batch()
+
+    def new_batch(self) -> None:
+        """Keep measured machine costs, discard the previous clients' acceptance history."""
+        super().__init__()
+        self.lanes: dict[str, _Acceptance] = {}
+        self.trim: set[str] = set()
+        self.packed_seconds: dict[tuple[int, int, int], float] = {}
+        self._last = 0.0, None
+
+    def observe(self, num_drafted: int, num_accepted: int, request: str | None = None) -> None:
+        super().observe(num_drafted, num_accepted, _MEMORY)
+        if request in self.lanes:
+            self.lanes[request].observe(num_drafted, num_accepted, 12)
+
+    def finished(self, tokens: list[int], packed_depth: int = 0, *, long_context: bool = False) -> None:
+        """A step with so many tokens for each request is done. If it and the one before only decoded, it has taken the
+        time since then. Seed C4 with a spike-checked trial, then smooth as in Wave 3."""
+        now, (before, kind) = perf_counter(), self._last
+        this = (len(tokens), tokens[0] - 1) if tokens and tokens[0] - 1 in self.depths and tokens.count(tokens[0]) == len(tokens) else None
+        long_context = bool(long_context and LONG_COST and MIN_DEPTH == 2)
+        prices = self.long_seconds if long_context else self.seconds
+        if packed_depth:
+            this = (len(tokens), packed_depth, len(tokens) * (packed_depth + 1) - sum(tokens))
+            prices = self.packed_seconds
+        if this:
+            self.steps += 1
+            n = len(tokens)
+            self.clocks[n] = self.clocks.get(n, 0) + 1
+        if this and (long_context, this) == kind and now > before:
+            if prices is self.seconds:
+                self.samples[this] = self.samples.get(this, 0) + 1
+                self.timed[this] = self.clocks[n]
+            if self.paged and prices is self.seconds:
+                # The first I/O stall must not set the price for 32 steps.
+                # Retain short, same-shape windows, including real NVMe waits.
+                samples = self.recent.setdefault(this, deque(maxlen=9))
+                samples.append(now - before)
+                # C4 unions vary considerably from step to step. A moving
+                # nine-sample median can lock out a depth for 256 steps on
+                # a short cluster of cold misses. Seed with the comparable
+                # trial (including a third sample on disagreement), then
+                # use Wave 3's bounded 1/32 update. C1 keeps its quick veto.
+                if (n != 4 or TP1_TRIALS is not None or len(samples) <= 2
+                        or (len(samples) == 3 and _disagree(samples))):
+                    prices[this] = median(samples)
+                    prices = None
+            if prices is not None:
+                usual = prices.setdefault(this, now - before)
+                prices[this] += (min(now - before, 2 * usual) - usual) / _MEMORY
+        self._last = now, (long_context, this)
+
+    def relative_time(self, depth: int, requests: int, *, long_context: bool = False) -> float:
+        """Of a step with so many drafts, against one with two. C1 paging uses measured ratios once both prices are established."""
+        prices = self.long_seconds if long_context else self.seconds
+        assumed = (depth - 2) * (LONG_COST if long_context else self.cost)
+        two, this = prices.get((requests, 2)), prices.get((requests, depth))
+        if (self.paged and two and this and not long_context
+                and min(self.samples.get((requests, k), 0) for k in (depth, 2)) >= _BURST - 1):
+            # Allow true measured ratios on all paged concurrencies (including C4 where k=2
+            # shares experts across requests and adds <10% latency), bounded against clock noise.
+            return min(max(this / two, 0.35), 3.0)
+        if LANES and depth == 1 and requests in (3, 4):
+            assumed = -0.18  # one draft avoids the incremental pass as well as a target row per user
+        low, high = sorted((assumed / 2, assumed * 1.5))
+        if long_context and depth == 3:
+            high = 1.5 * self.cost  # A measured long step can still veto an optimistic prior.
+        return 1 + min(max(this / two - 1 if two and this else assumed, low), high)
+
+    def explore(self, depths: range, requests: int = 1) -> int | None:
+        """Latch a whole trial before the first timed interval can update its price."""
+        if not EXPLORE or len(depths) < 2:
+            return None
+        if not self.paged:
+            phase = self.steps % EXPLORE
+            return depths[phase // _BURST] if phase < _BURST * len(depths) else None
+
+        # The async scheduler may still retire an older graph after we
+        # switch depth. Count actual comparable intervals, not plan calls.
+        clock = self.clocks.get(requests, 0)
+        # Do not burn exploration steps on transient n=2/n=3 drain steps as a C4 batch finishes.
+        if requests in (2, 3) and clock < 2 * _BURST and requests not in self.bursts:
+            return None
+        burst = self.bursts.get(requests)
+        if burst is not None:
+            start, k, goal = burst
+            samples_k = self.samples.get((requests, k), 0)
+            recent_k = self.recent.get((requests, k))
+            # If the two intervals of a trial disagree by >1.5x (one cold NVMe miss),
+            # extend the trial by one step so the 3-sample median rejects the outlier.
+            spiked = (samples_k == goal and recent_k is not None and len(recent_k) == 2
+                      and _disagree(recent_k))
+            if k in depths and clock - start < 2 * _BURST and (samples_k < goal or spiked):
+                return k
+        for k in depths:
+            key = requests, k
+            samples = self.samples.get(key, 0)
+            fresh = samples >= _BURST - 1 and clock - self.timed[key] < EXPLORE
+            if fresh or clock - self.attempted.get(key, -EXPLORE) < EXPLORE:
+                continue
+            self.attempted[key] = clock
+            self.bursts[requests] = clock, k, samples + _BURST - 1
+            # Reprice after a long absence without dragging the old median
+            # into the new burst. Keep the last published price until timed.
+            self.recent.pop(key, None)
+            return k
+        return None
+
+    def _standalone(self, limit: int, requests: int) -> int:
+        if TP1_TRIALS == "0" or limit < 2:
+            return min(1, limit)
+        if (trial := self.explore(range(1, 3), requests)) is not None:
+            return trial
+        if min(self.samples.get((requests, k), 0) for k in (1, 2)) < _BURST - 1:
+            return 1
+        one, two = (self.tokens_per_step(k) / self.seconds[requests, k] for k in (1, 2))
+        if two <= 1.03 * one:
+            return 1
+        if limit < 3 or requests != 1 or self.samples[1, 2] < 8:
+            return 2
+        # A third proposal on a single drive is only worth probing after
+        # sustained evidence for two, never on a four-user eight-row graph.
+        if (trial := self.explore(range(1, 4), requests)) is not None:
+            return trial
+        if self.samples.get((1, 3), 0) >= _BURST - 1:
+            return 3 if self.tokens_per_step(3) / self.seconds[1, 3] > 1.03 * two else 2
+        return 2
+
+    def choose(self, limit: int, requests: int = 1) -> int:
+        """The depth of most tokens per second, up to what the schedule gives this batch."""
+        if TP1_TRIALS is not None:
+            return self._standalone(limit, requests)
+        if (exploring := self.explore(choices(limit), requests)) is not None:
+            return exploring
+        return max(choices(limit), key=lambda k: self.tokens_per_step(k) / self.relative_time(k, requests))
+
+    def plan(self, limit: int, scheduled: dict[str, int], remaining: dict[str, int] | None = None) -> int:
+        """Plan the next proposals from completed observations, without inspecting any proposal."""
+        n = len(scheduled)
+        long_c4 = remaining is not None and n == 4 and MIN_DEPTH == 2 and LONG_COST > 0
+        if TP1_TRIALS is not None or (not long_c4 and (not LANES or not 1 <= n <= 4)):
+            self.lanes.clear()
+            self.trim.clear()
+            return self.choose(limit, n)
+        self.lanes = {key: self.lanes.get(key) or _Acceptance() for key in scheduled}
+        self.trim.clear()
+        depths = choices(limit) if n >= 3 or os.environ.get("ML5_EXPERT_STORE") else range(min(2, limit), limit + 1)
+        if long_c4:
+            if len(depths) == 1:
+                return depths.start
+
+            def progress(k):
+                # One target token is guaranteed. Only proposals before the output cap can pay.
+                expected = {key: lane.tokens_per_step(min(k, remaining[key] - 1))
+                            for key, lane in self.lanes.items()}
+                return sum(expected.values()), min(y / remaining[key] for key, y in expected.items())
+
+            total, slowest = progress(2)
+
+            def value(k):
+                rate, tail = progress(k)
+                return (rate / total + tail / slowest) / self.relative_time(k, n, long_context=True)
+
+            return max(depths, key=value)
+        if (exploring := self.explore(depths, n)) is not None:
+            return exploring
+        yields = {k: sum(lane.tokens_per_step(k) for lane in self.lanes.values()) for k in depths}
+        best = max(depths, key=lambda k: yields[k] / self.relative_time(k, n))
+        # A mixed batch uses token-keyed graphs. Require a timed uniform baseline first.
+        full = self.seconds.get((n, best))
+        floor = depths.start
+        if PACKED and n >= 3 and full and best > floor:
+            lost = {key: lane.tokens_per_step(best) - lane.tokens_per_step(floor) for key, lane in self.lanes.items()}
+            # With a two-draft floor only 14/16 or 10/12 avoids padding without sacrificing a third lane.
+            weak = {key for key, gain in lost.items() if gain < self.cost * (best - floor)}
+            if floor == 2:
+                weak = set(sorted(weak, key=lambda key: (lost[key], key))[:2])
+            saved = len(weak) * (best - floor)
+            if saved >= 2 and len(weak) < n:
+                # The drafter remains rectangular. Credit only half the marginal cost until timed.
+                marginal = 1 - self.relative_time(floor, n) / self.relative_time(best, n)
+                estimate = full * (1 - 0.5 * marginal * len(weak) / n)
+                price = self.packed_seconds.get((n, best, saved), estimate)
+                if yields[best] - sum(lost[key] for key in weak) > yields[best] * price / full:
+                    self.trim = weak
+        return best

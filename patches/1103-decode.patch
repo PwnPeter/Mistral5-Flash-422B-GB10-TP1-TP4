@@ -1,0 +1,153 @@
+--- a/vllm/models/mistral/mistral_large5/nvidia/model.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/model.py
+@@ -529,6 +529,7 @@
+                 else mixer_output
+             )
+         extra_update: torch.Tensor | None = None
++        pre_add = False
+         if self.mlp is not None:
+             assert self.ffn_wide_residual is not None
+             assert self.post_attention_layernorm is not None
+@@ -584,12 +585,18 @@
+                     shortcut_opt, down_proj_input = block_input[1]
+                     assert shortcut_opt is not None
+                     shortcut = shortcut_opt
++                pre_add = (
++                    windows is not None and prefetch.FUSE_ROCE and num_tokens <= 16
++                    and self.mlp.up_sharded and not self.mlp.reduce_combined
++                    and self.next_wide_reads is not None
++                )
+                 routed_output, shared_output = self.mlp(
+                     ffn_input,
+                     shortcut,
+                     down_proj_input,
+                     scatter=scatter,
+                     gather_routed=gather_routed,
++                    defer_add=pre_add,
+                     router_logits=router_logits,
+                     routed_input=routed_input,
+                 )
+@@ -629,6 +636,7 @@
+             reads_for(self.next_wide_reads()),
+             reduce_update=reduce_update,
+             reduce_window=fused_window,
++            pre_add=pre_add,
+         )
+
+
+--- a/vllm/models/mistral/mistral_large5/nvidia/moe.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/moe.py
+@@ -471,9 +471,10 @@
+         routed_input: torch.Tensor | None = None,
+         scatter: Callable[[torch.Tensor], torch.Tensor] | None = None,
+         gather_routed: Callable[[torch.Tensor], torch.Tensor] | None = None,
++        defer_add: bool = False,
+     ) -> tuple[torch.Tensor | None, torch.Tensor]:
+         """Returns (routed, shared). With the up-projection sharded, routed is None
+-        and shared holds both: reduced here, or partial for the caller to reduce."""
++        and shared holds both unless the caller adds the two before sending."""
+         if self.streamed:
+             if gather_routed is not None or scatter is not None:
+                 raise RuntimeError("Astra V2 requires unsharded residuals")
+@@ -515,6 +516,8 @@
+             shared_output = torch.ops.vllm.ml5_shared_experts_join(
+                 tok, dependency, routed_output, id(self), self.hidden_size
+             )
++            if defer_add:
++                return routed_output, shared_output
+             combined = shared_output + routed_output
+             if self.reduce_combined:
+                 combined = tensor_model_parallel_all_reduce(combined)
+@@ -529,6 +532,8 @@
+         if not self.streamed:
+             shared_output = self.shared_experts(ffn_input)
+         if self.up_sharded:
++            if defer_add:
++                return routed_output, shared_output
+             combined = shared_output + routed_output
+             if self.reduce_combined:
+                 combined = tensor_model_parallel_all_reduce(combined)
+--- a/vllm/models/mistral/mistral_large5/nvidia/wide_residual.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/wide_residual.py
+@@ -244,6 +244,7 @@
+     store_normed2: bool,
+     quantize2: bool,
+     reduce_window: int = -1,
++    pre_add: bool = False,
+ ) -> _Outputs:
+     new_streams = (
+         torch.empty_like(streams, memory_format=torch.contiguous_format)
+@@ -277,6 +278,7 @@
+     store_normed2: bool,
+     quantize2: bool,
+     reduce_window: int = -1,
++    pre_add: bool = False,
+ ) -> _Outputs:
+     outputs = _fused_wide_write_read_rms_norm_fake(
+         streams,
+@@ -343,6 +345,7 @@
+             and sm121.wide_supported(hidden_size, (streams, update, extra_update, weight, weight2))
+             and all(t.dtype == torch.float32 and t.is_contiguous()
+                     for t in (read_logit, read_logit2, write_logit, retention_logit))
++            and (not pre_add or (extra_update is not None and extra_update.is_contiguous()))
+             and sm121.can_fuse(comm, update)
+         ):
+             reads = [(read_logit, weight, eps, out), (read_logit2, weight2, eps2, out2)]
+@@ -351,10 +354,13 @@
+             prefetch.begin_prefetch(update, reduce_window)
+             sm121.reduce_wide(
+                 comm, streams, update, extra_update, write_logit, retention_logit,
+-                max_forget, new_streams, reads[:count], quantized[:count],
++                max_forget, new_streams, reads[:count], quantized[:count], pre_add=pre_add,
+             )
+             prefetch.end_prefetch(reduce_window)
+             return outputs
++        if pre_add:
++            assert extra_update is not None
++            update, extra_update = update + extra_update, None
+         update = prefetch._prefetch_all_reduce(update, reduce_window)
+
+     # LAB: one CUDA kernel for every row count, so a row's result never depends on the
+@@ -509,6 +515,7 @@
+         *,
+         reduce_update: bool = False,
+         reduce_window: int = -1,
++        pre_add: bool = False,
+     ) -> tuple[torch.Tensor, tuple[WideReadResult, ...]]:
+         return wide_reads(
+             hidden_states,
+@@ -516,6 +523,7 @@
+             (self, update, extra_update),
+             reduce_update=reduce_update,
+             reduce_window=reduce_window,
++            pre_add=pre_add,
+         )
+
+
+@@ -527,6 +535,7 @@
+     *,
+     reduce_update: bool = False,
+     reduce_window: int = -1,
++    pre_add: bool = False,
+ ) -> tuple[torch.Tensor, tuple[WideReadResult, ...]]:
+     """Optional write, then up to two read+RMSNorms (+ MXFP8 quant) in one kernel."""
+     connection, update, extra_update = write if write is not None else (None,) * 3
+@@ -540,6 +549,9 @@
+         if connection is not None:
+             assert update is not None, "a write needs an update"
+             if reduce_window >= 0:
++                if pre_add:
++                    assert extra_update is not None
++                    update, extra_update = update + extra_update, None
+                 update = torch.ops.vllm.ml5_prefetch_all_reduce(update, reduce_window)
+             elif reduce_update:
+                 update = tensor_model_parallel_all_reduce(update)
+@@ -578,7 +590,7 @@
+         connection.max_forget if connection is not None else 0.0,
+         *args[0],
+         *(args[1] if len(args) == 2 else (None, None, 0.0, False, False)),
+-        *((reduce_window,) if reduce_window >= 0 else ()),
++        *((reduce_window, pre_add) if reduce_window >= 0 else ()),
+     )
+     results = tuple(
+         (

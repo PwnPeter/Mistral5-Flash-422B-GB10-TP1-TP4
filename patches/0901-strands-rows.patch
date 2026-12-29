@@ -1,0 +1,67 @@
+--- a/vllm/model_executor/kernels/linear/mxfp8/b12x.py
++++ b/vllm/model_executor/kernels/linear/mxfp8/b12x.py
+@@ -58,7 +58,7 @@
+     if coded is not None:
+         from ml5_spark.strands import multiply, restore
+
+-        if 1 <= input_2d.shape[0] <= 16 and input_2d.dtype == torch.bfloat16 and input_2d.data_ptr() % 16 == 0:
++        if input_2d.shape[0] in coded.rows and input_2d.dtype == torch.bfloat16 and input_2d.data_ptr() % 16 == 0:
+             output = multiply(coded, input_2d)
+             if bias is not None:
+                 output = output + bias
+--- a/vllm/models/mistral/mistral_large5/nvidia/prefetch.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/prefetch.py
+@@ -37,7 +37,7 @@
+ # Beyond this, kernels are bound by compute and the prefetch only takes L2 from them.
+ MAX_ROWS = 64
+
+-Weights = Callable[[], Sequence[torch.Tensor]]
++Weights = Callable[[int], Sequence[torch.Tensor]]
+
+
+ class _Side:
+@@ -50,17 +50,18 @@
+     mlps: list[nn.Module | None] = []
+
+
+-def _linear_weight(linear: nn.Module) -> torch.Tensor:
+-    if hasattr(linear, "_ml5_strands"):
+-        return linear._ml5_strands.data
++def _linear_weight(linear: nn.Module, rows: int) -> torch.Tensor:
+     packed = getattr(linear, "b12x_mxfp8_packed_weight", None)
++    coded = getattr(linear, "_ml5_strands", None)
++    if coded is not None and (rows in coded.rows or not packed.weight.values.numel()):
++        return coded.data
+     return linear.weight if packed is None else packed.weight.values
+
+
+-def _mixer_weights(layer: nn.Module) -> Sequence[torch.Tensor]:
++def _mixer_weights(layer: nn.Module, rows: int) -> Sequence[torch.Tensor]:
+     attn = layer.self_attn
+     mixer = _linear_weight(
+-        attn.wqkv_gate if layer.spec.is_linear_attention else attn.qkv_proj
++        attn.wqkv_gate if layer.spec.is_linear_attention else attn.qkv_proj, rows
+     )
+     # An MoE whose experts are on the NVMe drive routes before the mixer.
+     if getattr(layer.mlp, "asks_ahead", False):
+@@ -68,12 +69,12 @@
+     return [mixer]
+
+
+-def _ffn_weights(layer: nn.Module) -> Sequence[torch.Tensor]:
++def _ffn_weights(layer: nn.Module, rows: int) -> Sequence[torch.Tensor]:
+     mlp = layer.mlp
+     if layer.spec.is_moe:
+-        down_proj = _linear_weight(mlp.routed_expert_down_proj)
++        down_proj = _linear_weight(mlp.routed_expert_down_proj, rows)
+         return [down_proj] if mlp.asks_ahead else [mlp.gate.weight, down_proj]
+-    return [_linear_weight(mlp.w1)]
++    return [_linear_weight(mlp.w1, rows)]
+
+
+ def attach_windows(layers: Sequence[nn.Module]) -> None:
+@@ -105,3 +106,3 @@
+         side.wait_stream(main)
+-        sm121.launch_prefetch(side.cuda_stream, sm121.plan_prefetch(weights()))
++        sm121.launch_prefetch(side.cuda_stream, sm121.plan_prefetch(weights(x.shape[0])))
+         _Side.pending = True

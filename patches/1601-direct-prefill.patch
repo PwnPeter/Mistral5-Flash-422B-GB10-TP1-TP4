@@ -1,0 +1,102 @@
+--- a/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa.py
+@@ -250,6 +250,18 @@
+     num_rows: int  # context rows of all its requests
+     # Cache row of each workspace row, set by the group's first layer.
+     rows: torch.Tensor | None = field(default=None, compare=False)
++    direct_lengths: torch.Tensor | None = field(default=None, compare=False)
++
++    def causal_lengths(self, device: torch.device) -> torch.Tensor:
++        # Cached with the workspace, shared by every attention layer. The
++        # Triton kernel clamps each bound to index_topk and masks -1 slots.
++        if self.direct_lengths is None:
++            query = self.tokens.stop - (self.tokens.start or 0)
++            self.direct_lengths = torch.arange(
++                self.num_rows - query + 1, self.num_rows + 1,
++                device=device, dtype=torch.int32,
++            )
++        return self.direct_lengths
+
+
+ @dataclass
+@@ -270,6 +282,23 @@
+     num_fp8_tokens: int = 0
+     prefill: SparseMQAPrefill | None = None
+
++    def direct_prefill_indices(self, topk: torch.Tensor) -> torch.Tensor | None:
++        """A single request per workspace has zero offset, even after prefix reuse."""
++        if (self.num_fp8_tokens or self.prefill is None or not self.prefill.chunks
++                or topk.dtype != torch.int32 or topk.ndim != 2 or not topk.is_contiguous()
++                or topk.shape[0] != self.num_actual_tokens):
++            return None
++        end = 0
++        for chunk in self.prefill.chunks:
++            # The builder rebases each workspace to its first request. Check
++            # only host metadata, never read workspace_starts from the GPU.
++            if (chunk.block_table.shape[0] != 1 or (chunk.tokens.start or 0) != end
++                    or chunk.tokens.step not in (1, None) or chunk.tokens.stop is None
++                    or not 0 < chunk.tokens.stop - end <= chunk.num_rows):
++                return None
++            end = chunk.tokens.stop
++        return topk if end == self.num_actual_tokens else None
++
+
+ class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
+     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
+@@ -603,22 +632,31 @@
+             return output
+         # Prefill tokens select rows of their chunk's workspace.
+         prefill = attn_metadata.prefill
+-        global_indices, valid_counts = triton_convert_req_index_to_global_index(
+-            attn_metadata.token_to_req[:num_tokens],
+-            attn_metadata.block_table,
+-            topk_indices,
+-            BLOCK_SIZE=page_size,
+-            BLOCK_STRIDE_ROWS=block_stride_rows,
+-            NUM_TOPK_TOKENS=topk_indices.shape[1],
+-            HAS_PREFILL_WORKSPACE=prefill is not None,
+-            prefill_workspace_request_ids=None
+-            if prefill is None
+-            else prefill.request_ids,
+-            prefill_workspace_starts=None
+-            if prefill is None
+-            else prefill.workspace_starts,
+-            return_valid_counts=True,
++        # Triton masks both negative padding and out-of-workspace indices.
++        # Other backends and every mixed or paged batch keep explicit counts.
++        global_indices = (
++            attn_metadata.direct_prefill_indices(topk_indices)
++            if prefill is not None and self.prefill_kernel is triton_sparse_mqa_fwd
++            else None
+         )
++        valid_counts = None
++        if global_indices is None:
++            global_indices, valid_counts = triton_convert_req_index_to_global_index(
++                attn_metadata.token_to_req[:num_tokens],
++                attn_metadata.block_table,
++                topk_indices,
++                BLOCK_SIZE=page_size,
++                BLOCK_STRIDE_ROWS=block_stride_rows,
++                NUM_TOPK_TOKENS=topk_indices.shape[1],
++                HAS_PREFILL_WORKSPACE=prefill is not None,
++                prefill_workspace_request_ids=None
++                if prefill is None
++                else prefill.request_ids,
++                prefill_workspace_starts=None
++                if prefill is None
++                else prefill.workspace_starts,
++                return_valid_counts=True,
++            )
+         kv = rows.unsqueeze(1)
+         indices = global_indices.unsqueeze(1)
+         if prefill is None:
+@@ -659,7 +697,8 @@
+                 indices[chunk.tokens],
+                 self.scale,
+                 None,
+-                valid_counts[chunk.tokens],
++                chunk.causal_lengths(topk_indices.device)
++                if valid_counts is None else valid_counts[chunk.tokens],
+                 output[chunk.tokens],
+             )
+         return output

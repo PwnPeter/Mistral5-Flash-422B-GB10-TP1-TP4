@@ -1,0 +1,110 @@
+--- a/vllm/v1/worker/gpu_worker.py
++++ b/vllm/v1/worker/gpu_worker.py
+@@ -8,6 +8,7 @@
+ import time
+ from collections.abc import Iterable
+ from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
++from dataclasses import replace
+ from datetime import timedelta
+ from fnmatch import filter as fnmatch_filter
+ from types import NoneType
+@@ -171,6 +172,41 @@
+     return all_reduce_int(get_world_group().cpu_group, value)
+
+
++@contextmanager
++def _short_profile(worker: "Worker"):
++    """Fixed KV only. Keep the longest step and one example of every layer kind."""
++    if os.environ.get("VLLM_ML5_SHORT_PROFILE") != "1":
++        yield
++        return
++    model = worker.get_model()
++    trunk = next((m for m in model.modules() if hasattr(m, "layer_specs")), None)
++    if trunk is None or trunk.start_layer == trunk.end_layer:
++        yield
++        return
++    started = time.perf_counter()
++    start, end = trunk.start_layer, trunk.end_layer
++    kinds = [replace(spec, layer_idx=0) for spec in trunk.layer_specs[start:end]]
++    short = start + max(map(kinds.index, kinds)) + 1
++    last = trunk.layers[short - 1]
++    reads = last.next_wide_reads
++    images = worker.model_config.multimodal_config
++    profile_image = images is not None and not images.skip_mm_profiling
++    try:
++        if profile_image:
++            side = 16 * model.vision_args.patch_size * model.vision_args.spatial_merge_size
++            model.embed_multimodal(images=[torch.zeros(3, side, side, device=worker.device)])
++            images.skip_mm_profiling = True
++        trunk.end_layer = short
++        last.next_wide_reads = trunk.layers[end - 1].next_wide_reads
++        yield
++    finally:
++        trunk.end_layer, last.next_wide_reads = end, reads
++        if profile_image:
++            images.skip_mm_profiling = False
++    logger.info("ML5 profile %d/%d layers in %.2f s", short - start, end - start,
++                time.perf_counter() - started)
++
++
+ def _num_workspace_lanes(vllm_config: VllmConfig) -> int:
+     spec_config = vllm_config.speculative_config
+     return (
+@@ -784,7 +820,11 @@
+         if kv_cache_memory_bytes := self.cache_config.kv_cache_memory_bytes:
+             # still need a profile run which compiles the model for
+             # max_num_batched_tokens
+-            with set_current_vllm_config(self.vllm_config):
++            with (
++                set_current_vllm_config(self.vllm_config),
++                startup_timing.phase("ML5 longest step"),
++                _short_profile(self),
++            ):
+                 self.model_runner.profile_run(
+                     randomize_inputs=self.randomize_dummy_inputs
+                 )
+@@ -1330,7 +1370,10 @@
+         from ml5_spark.projections import warm_bf12
+         with startup_timing.phase("ML5 serving GEMV"):
+             warm_bf12(self.get_model())
+-        startup_timing.dump()
++        if (timing := startup_timing.dump()) and self.rank == 0:
++            logger.info("ML5 startup seconds %s", ", ".join(
++                f"{p['name']} {p['seconds']:.2f}" for p in timing["phases"]
++            ))
+
+         # All warmup is done — start monitoring for unexpected JIT
+         # compilations that would cause latency spikes during inference.
+--- a/vllm/model_executor/warmup/b12x_warmup.py
++++ b/vllm/model_executor/warmup/b12x_warmup.py
+@@ -49,6 +49,21 @@
+     return warmed
+
+
++def _plan_longest_step(model: torch.nn.Module, tokens: int) -> None:
++    """Expert plans belong to individual layers, including those omitted by profiling."""
++    from vllm.model_executor.layers.fused_moe.b12x import B12xExperts
++
++    for layer in model.modules():
++        experts = getattr(layer, "b12x_warmup_provider", None)
++        if isinstance(experts, B12xExperts):
++            experts.workspace_shapes(
++                M=tokens, N=0, K=experts._prepared().hidden_size,
++                topk=int(experts.moe_config.experts_per_token),
++                global_num_experts=0, local_num_experts=0,
++                expert_tokens_meta=None, activation=layer.activation,
++            )
++
++
+ def b12x_warmup(worker: "Worker", cudagraph_capture_sizes: list[int]) -> None:
+     if not current_platform.is_cuda():
+         return
+@@ -94,6 +109,8 @@
+             name,
+         )
+     del units  # warmup closures retain one original weight per signature
++    if os.environ.get("VLLM_ML5_SHORT_PROFILE") == "1":
++        _plan_longest_step(models[0], max_num_batched_tokens)
+     if (os.environ.get("VLLM_ML5_ORDER_PREFILL") == "1"
+             or os.environ.get("VLLM_ML5_SP_MXFP8_GDP_AG") == "1"
+             or os.environ.get("VLLM_ML5_SP_MXFP8_QKV_AG") == "1"):

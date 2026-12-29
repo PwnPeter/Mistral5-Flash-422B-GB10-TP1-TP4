@@ -1,0 +1,77 @@
+Time the steps by their number of drafts and requests, for the choice of the MTP depth (0303), and let it choose one draft.
+
+It assumed that a third draft makes every step 15.7% longer, as ring-s8 measured for one user on four Sparks. That depends
+on the number of Sparks, on how many requests decode together, and on how many experts their texts have in common.
+
+It chose among the depths in vLLM's schedule by number of requests: 2 or 3, and always 3 where the schedule has only that.
+Now it has every depth from 1 up to the schedule's. Four users who write prose get about 5% more tokens a second with one
+draft than with two, and one or two Sparks, where every token more waits for its experts, 10 to 20% [estimates]. A single
+draft takes no pass of its own: it comes with the drafter's pass over the tokens just verified. Every depth has its CUDA
+graphs, those of the target and those of the drafts.
+
+diff --git a/vllm/config/vllm.py b/vllm/config/vllm.py
+index 65e368ea57e5..e833bd8482ac 100644
+--- a/vllm/config/vllm.py
++++ b/vllm/config/vllm.py
+@@ -843,6 +843,7 @@ class VllmConfig:
+             or num_new_sampled_tokens <= 0
+         ):
+             return {decode_query_len: max_num_seqs}
++        from ml5_spark import depth
+         from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
+ 
+         dense_schedule = build_dynamic_sd_schedule_lookup(
+@@ -853,8 +854,9 @@ class VllmConfig:
+         # By ascending batch size, so each query length keeps its widest batch.
+         return {
+             k + num_new_sampled_tokens: batch_size
+-            for batch_size, k in enumerate(dense_schedule)
++            for batch_size, most in enumerate(dense_schedule)
+             if batch_size > 0
++            for k in (depth.choices(most) if depth.ENABLED else (most,))  # LAB
+         }
+ 
+     def get_draft_decode_cudagraph_request_sizes(self) -> list[int]:
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index 2249f135228c..0ffe31715dc2 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -1976,7 +1976,7 @@ class Scheduler(SchedulerInterface):
+             ]
+             if self.depth_controller is not None:
+                 num_spec_tokens_to_schedule = self.depth_controller.choose(
+-                    num_spec_tokens_to_schedule
++                    num_spec_tokens_to_schedule, len(num_scheduled_tokens)
+                 )
+ 
+         scheduler_output = SchedulerOutput(
+@@ -2679,6 +2679,8 @@ class Scheduler(SchedulerInterface):
+             model_runner_output.prompt_token_id_logprobs_dict
+         )
+         num_scheduled_tokens = scheduler_output.num_scheduled_tokens
++        if self.depth_controller is not None and num_scheduled_tokens:
++            self.depth_controller.finished([*num_scheduled_tokens.values()])
+         num_drafted_tokens_per_req = model_runner_output.num_drafted_tokens_per_req
+         num_verified_tokens_per_req = model_runner_output.num_verified_tokens_per_req
+         pooler_outputs = model_runner_output.pooler_output
+diff --git a/vllm/v1/worker/gpu/spec_decode/autoregressive/cudagraph_utils.py b/vllm/v1/worker/gpu/spec_decode/autoregressive/cudagraph_utils.py
+index 032da2a2d7c0..aa8e419242df 100644
+--- a/vllm/v1/worker/gpu/spec_decode/autoregressive/cudagraph_utils.py
++++ b/vllm/v1/worker/gpu/spec_decode/autoregressive/cudagraph_utils.py
+@@ -4,6 +4,7 @@ from collections.abc import Callable
+ from dataclasses import dataclass, replace
+ 
+ import torch
++from ml5_spark import depth
+ 
+ from vllm.config.compilation import CUDAGraphMode
+ from vllm.v1.kv_cache_interface import KVCacheConfig
+@@ -66,6 +67,8 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
+                 vllm_max_batch_size=self.max_num_reqs,
+                 vllm_num_speculative_tokens=self.vllm_config.num_speculative_tokens,
+             )
++            if depth.ENABLED:  # LAB: a step may have fewer drafts than its batch size
++                dense_schedule = [*depth.choices(max(dense_schedule))]
+             self._capture_descs = {
+                 mode: [
+                     SpeculatorBatchDescriptor(**vars(desc), num_speculative_tokens=k)

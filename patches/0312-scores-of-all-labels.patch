@@ -1,0 +1,34 @@
+/generative_scoring answers with the probabilities of all label tokens.
+
+It gave that of the first label only. A client that wanted the others asked again with the labels in another order, and
+got them from another run of the model. Two runs of one prompt may differ in their last bits: the kernel for the experts
+adds with atomics, in the order in which they finish. The Astra engine's live check found 0.9955 that way, where one run
+gives exactly 1. `score` is what it was.
+
+diff --git a/vllm/entrypoints/generate/generative_scoring/serving.py b/vllm/entrypoints/generate/generative_scoring/serving.py
+index 052ef30146c2..21ec7fd4eb01 100644
+--- a/vllm/entrypoints/generate/generative_scoring/serving.py
++++ b/vllm/entrypoints/generate/generative_scoring/serving.py
+@@ -127,12 +127,14 @@ class GenerativeScoringItemResult(OpenAIBaseModel):
+         index: The index of this item in the input items list.
+         object: Type of object, always "score".
+         score: The probability score for the first label token.
++        scores: Those of all label tokens, in the order of the request.
+ 
+     """
+ 
+     index: int
+     object: Literal["score"] = "score"
+     score: float
++    scores: list[float]
+ 
+ 
+ class GenerativeScoringResponse(OpenAIBaseModel):
+@@ -330,6 +332,7 @@ class ServingGenerativeScoring(BaseServing):
+                 GenerativeScoringItemResult(
+                     index=i,
+                     score=score,
++                    scores=[token_probs[label] for label in request.label_token_ids],
+                 )
+             )
+ 

@@ -1,0 +1,57 @@
+--- a/flashinfer/experimental/b12x/gemm/blockscaled/_preparation.py
++++ b/flashinfer/experimental/b12x/gemm/blockscaled/_preparation.py
+@@ -17,6 +17,7 @@
+     prq_group_size,
+ )
+
++import os
+ from collections.abc import Mapping
+ from dataclasses import dataclass, replace
+ from types import MappingProxyType
+@@ -470,11 +471,18 @@
+     return rows * k + rows * scale_columns + tiles * 32 * 4 * 4
+
+
++_PREFILL_SCRATCH = os.getenv("ML5_PREFILL_SCRATCH") == "1"
++
++
++def _keep_bases(query):
++    return not _PREFILL_SCRATCH or query.num_tokens < _MXFP8_PREFILL_MIN_ROWS
++
++
+ def _owned_bytes(query, config, device=None):
+     if query.workspace_form != "owned":
+         return 0
+     owned = _workspace_bytes(query, config, device)
+-    if functional_mxfp8_quantization(query, config):
++    if functional_mxfp8_quantization(query, config) and _keep_bases(query):
+         owned += _mxfp8_bases_nbytes(query)
+     return owned
+
+@@ -788,7 +796,16 @@
+             mxfp8_rows_from_bases,
+         )
+
+-        values_base, scale_rows_base, scale_physical_base = self.mxfp8_bases
++        bases = self.mxfp8_bases
++        if bases is None and not _keep_bases(self.query):
++            # Scoped to quantize and GEMM on the calling stream. No cross-stream alias.
++            from b12x.gemm._shared.wo_mxfp8 import empty_mxfp8_rows_bases
++
++            bases = empty_mxfp8_rows_bases(
++                m, self.query.padded_in_features, num_groups=1,
++                device=self.device, initialize_scales=False,
++            )
++        values_base, scale_rows_base, scale_physical_base = bases
+         tiles = -(-m // MXFP8_SCALE_ROW_TILE)
+         return mxfp8_rows_from_bases(
+             values_base[:m],
+@@ -1438,7 +1455,7 @@
+                     workspace = torch.empty(
+                         needed, dtype=torch.uint8, device=resolved_device
+                     )
+-            if functional_mxfp8_quantization(query, config):
++            if functional_mxfp8_quantization(query, config) and _keep_bases(query):
+                 from b12x.gemm._shared.wo_mxfp8 import empty_mxfp8_rows_bases
+
+                 previous = None if existing is None else existing.mxfp8_bases

@@ -1,0 +1,149 @@
+--- a/vllm/models/mistral/mistral_large5/nvidia/prefetch.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/prefetch.py
+@@ -32,6 +32,7 @@
+ from vllm.v1.worker.ubatching import dbo_enabled
+
+ FUSE_ROCE = sm121.FUSE_ROCE
++FUSE_MIXER = FUSE_ROCE and os.environ.get("VLLM_ML5_FUSE_MIXER") == "1"
+ ENABLED = sm121.PREFETCH_BYTES > 0 or FUSE_ROCE
+ OVERLAP_SHORTCUT = os.environ.get("VLLM_ML5_OVERLAP_SHORTCUT", "0") == "1"
+ # Beyond this, kernels are bound by compute and the prefetch only takes L2 from them.
+@@ -93,10 +94,22 @@
+         _Side.mlps += [layer.mlp] * len(ahead)
+
+
++def fuse_mixer(rows: int) -> bool:
++    return (
++        FUSE_MIXER and OVERLAP_SHORTCUT and 0 < rows <= 16
++        and not torch.compiler.is_compiling() and not dbo_enabled()
++        and get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.PIECEWISE
++    )
++
++
+ def begin_prefetch(x: torch.Tensor, window: int) -> None:
+     side, main = _Side.stream, current_stream()
+     assert side is not None
+     weights = _Side.windows[window]
++    # On a mixer window these exact weights are already in flight on the side stream.
++    if (weights is not None and weights.func is _ffn_weights and weights.args[0].spec.is_moe
++            and fuse_mixer(x.shape[0])):
++        return
+     # A piecewise graph is cut between windows, which would part a fork from its join.
+     if (
+         weights is not None and sm121.PREFETCH_BYTES and not dbo_enabled()
+@@ -137,8 +150,8 @@
+ ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+     """The all-reduce of a mixer whose block has an MoE, and what the MoE makes of the
+     block's input: the router's logits, and the rows for its experts."""
+-    moe, side, main = _Side.mlps[window], _Side.stream, current_stream()
+-    assert moe is not None and side is not None
++    moe = _Side.mlps[window]
++    assert moe is not None
+     rows = (
+         down
+         if scale is None
+@@ -151,16 +164,24 @@
+     if dbo_enabled() or (mixer.shape[0] <= MAX_ROWS and not tight):
+         mixer = _prefetch_all_reduce(mixer, window)
+         return mixer, project(moe.gate, shortcut), moe.routed_expert_down_proj(rows)[0]
++    return project_beside(tensor_model_parallel_all_reduce, mixer, moe, shortcut, rows)
++
++
++def project_beside(reduce, mixer, moe, shortcut, rows):
++    """The main branch may consume the reduced mixer directly in the wide read."""
++    side, main = _Side.stream, current_stream()
++    assert side is not None
+     side.wait_stream(main)
+-    with torch.cuda.stream(side):
+-        logits = project(moe.gate, shortcut)
+-        latent = moe.routed_expert_down_proj(rows)[0]
+-    mixer = tensor_model_parallel_all_reduce(mixer)
+-    main.wait_stream(side)
+-    # Their memory is the side stream's: it must not reuse it before `main` is done.
++    try:
++        with torch.cuda.stream(side):
++            logits = project(moe.gate, shortcut)
++            latent = moe.routed_expert_down_proj(rows)[0]
++        result = reduce(mixer)
++    finally:
++        main.wait_stream(side)
+     logits.record_stream(main)
+     latent.record_stream(main)
+-    return mixer, logits, latent
++    return result, logits, latent
+
+
+ def _shortcut_all_reduce_shapes(mixer, shortcut, down, scale, window):
+--- a/vllm/models/mistral/mistral_large5/nvidia/model.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/model.py
+@@ -482,9 +482,8 @@
+             )
+         else:
+             mixer_output = self.self_attn(linear_input, normed_hidden_states=normed)
+-        # 52 block boundaries and four dense FFN inputs can fold the sum
+-        # into the following read. The shortcut branch does useful work beside it.
+         fused_window = -1
++        fused_shortcut = False
+         if (
+             windows is not None
+             and prefetch.OVERLAP_SHORTCUT
+@@ -493,16 +492,20 @@
+         ):
+             assert block_input[1][0] is not None
+             down = block_input[1][1]
+-            quantized = isinstance(down, QuantizedActivation)
+-            mixer_output, router_logits, routed_input = (
+-                torch.ops.vllm.ml5_shortcut_all_reduce(
+-                    mixer_output,
+-                    block_input[1][0],
+-                    down.data if quantized else down,
+-                    down.scale if quantized else None,
+-                    windows[0],
+-                )
+-            )
++            fused_shortcut = prefetch.fuse_mixer(num_tokens)
++            if fused_shortcut:
++                fused_window = windows[0]
++            else:
++                quantized = isinstance(down, QuantizedActivation)
++                mixer_output, router_logits, routed_input = (
++                    torch.ops.vllm.ml5_shortcut_all_reduce(
++                        mixer_output,
++                        block_input[1][0],
++                        down.data if quantized else down,
++                        down.scale if quantized else None,
++                        windows[0],
++                    )
++                )
+         elif windows is not None and prefetch.FUSE_ROCE:
+             fused_window = windows[0]
+         elif windows is not None:
+@@ -548,14 +551,20 @@
+                     ffn_w1,
+                     store_normed=False,
+                 )
+-            residual_streams, (ffn_result,) = connection.write_and_read(
+-                residual_streams,
+-                update,
+-                None,
+-                (ffn_read,),
+-                reduce_update=reduce_update,
+-                reduce_window=fused_window,
+-            )
++
++            def read_ffn(mixer):
++                return connection.write_and_read(
++                    residual_streams, mixer, None, (ffn_read,),
++                    reduce_update=reduce_update, reduce_window=fused_window,
++                )
++
++            if fused_shortcut:
++                result, router_logits, routed_input = prefetch.project_beside(
++                    read_ffn, update, self.mlp, block_input[1][0], down
++                )
++            else:
++                result = read_ffn(update)
++            residual_streams, (ffn_result,) = result
+             gather_routed = gather if local is not None and local.local_moe else None
+             if gather is not None:
+                 normed_ffn = stored_normed(ffn_result)

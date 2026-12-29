@@ -1,0 +1,295 @@
+Run a prefill step as two halves that overlap at the all-reduces (vLLM's all-reduce-overlap schedule).
+
+Upstream refuses it for hybrid models. A recurrent state needs four things to survive the cut: the first
+half stores it where the second looks for it (in the block of the whole step's last token), each half has
+metadata builders of its own, what differs between the halves stays out of shared buffers, and each half
+exports the prefix-cache checkpoints (mamba_prefill_checkpoints) that fall into it.
+
+The cut is a multiple of 64 tokens after the start of a request. The recurrent kernels then work on the
+chunks of the whole step, and checkpoints stay where they were. A step whose halves cannot be prepared runs
+whole, with a line in the log: before, an assertion ended the server, and clients got HTTP 500.
+
+Decode steps are not cut, so the draft head keeps sharing their attention metadata. The side stream for
+the shared experts (0114) rests in a cut step: the other half computes during the all-reduce there.
+
+diff --git a/vllm/config/vllm.py b/vllm/config/vllm.py
+index 7abcbb2ae563..65e368ea57e5 100644
+--- a/vllm/config/vllm.py
++++ b/vllm/config/vllm.py
+@@ -3922,7 +3922,16 @@ class VllmConfig:
+             or model_config.is_encoder_decoder
+         ):
+             unsupported.append("dual batch overlap with multimodal models")
+-        if model_config is not None and model_config.is_hybrid:
++        if (
++            model_config is not None
++            and model_config.is_hybrid
++            and not (
++                # Its recurrent states have been taken through the split:
++                # `MambaHybridModelState.prepare_attn` for one microbatch.
++                schedule == "all-reduce-overlap"
++                and model_config.architecture.startswith("MistralLarge5")
++            )
++        ):
+             unsupported.append("dual batch overlap with hybrid models")
+         if self.compilation_config.cudagraph_mode == CUDAGraphMode.PIECEWISE:
+             # DBO captures FULL graphs only.
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/moe.py b/vllm/models/mistral/mistral_large5/nvidia/moe.py
+index 6db6731f662f..b31efcc8f950 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/moe.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/moe.py
+@@ -30,6 +30,7 @@ from vllm.models.mistral.mistral_large5.nvidia.wide_residual import WideResidual
+ from vllm.platforms import current_platform
+ from vllm.triton_utils import tl, triton
+ from vllm.utils.torch_utils import direct_register_custom_op
++from vllm.v1.worker.ubatching import dbo_enabled
+ 
+ _SHARED_EXPERT_STREAMS: dict[int, torch.cuda.Stream] = {}
+ _OVERLAP_SHARED_REG: dict[
+@@ -433,6 +434,8 @@ class MistralLatentMoE(nn.Module):
+             and scatter is None
+             and gather_routed is None
+             and isinstance(ffn_input, torch.Tensor)
++            # In a microbatched step the other half computes during the all-reduce.
++            and not dbo_enabled()
+         ):
+             tok = torch.ops.vllm.ml5_shared_experts_fork(
+                 ffn_input, routed_output, id(self)
+diff --git a/vllm/v1/worker/gpu/input_batch.py b/vllm/v1/worker/gpu/input_batch.py
+index 2cdec3060eaf..3be3c2ded20e 100644
+--- a/vllm/v1/worker/gpu/input_batch.py
++++ b/vllm/v1/worker/gpu/input_batch.py
+@@ -131,6 +131,10 @@ class InputBatch:
+     # adaptive verification with batch-sharded sampling, when the budget binds.
+     num_admitted_draft_tokens: "AdmittedDraftCounts | None" = None
+ 
++    # Set on a microbatch only: the batch of the whole step, and the row of it that
++    # is this one's first.
++    ubatch_of: "tuple[InputBatch, int] | None" = None
++
+     # Per-Mamba-group explicit prefill checkpoints indexed by batch row:
+     # group_id -> {row_idx: (checkpoint_offset, checkpoint_block_id)}.
+     mamba_prefill_checkpoints: dict[int, dict[int, tuple[int, int]]] | None = None
+diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
+index 80ce614c3bfe..0912ccaad7df 100644
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -2164,15 +2164,32 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+         if batch_desc.num_ubatches > 1:
+             assert self.ubatch_runner is not None
+             assert block_tables is not None and slot_mappings is not None
+-            ubatch_state = self.ubatch_runner.prepare(
+-                input_batch,
+-                block_tables,
+-                slot_mappings,
+-                batch_desc,
+-                dp_sync_state,
+-                for_capture=dummy_run and batch_desc.cg_mode == CUDAGraphMode.FULL,
+-            )
+-        elif not (dummy_run and skip_attn_for_dummy_run):
++            try:
++                ubatch_state = self.ubatch_runner.prepare(
++                    input_batch,
++                    block_tables,
++                    slot_mappings,
++                    batch_desc,
++                    dp_sync_state,
++                    for_capture=dummy_run and batch_desc.cg_mode == CUDAGraphMode.FULL,
++                )
++            except (
++                AssertionError,
++                AttributeError,
++                LookupError,
++                NotImplementedError,
++                TypeError,
++                ValueError,
++            ):
++                # The ranks prepare the same batch: what the code cannot cut here, it
++                # cannot cut on any of them. An error of the GPU, the memory or a disk
++                # may be of this rank alone, and the others would wait for its half.
++                if batch_desc.cg_mode == CUDAGraphMode.FULL or self.dp_size > 1:
++                    raise
++                logger.exception(
++                    "Could not cut a step of %d tokens in two: it runs whole", num_toks
++                )
++        if ubatch_state is None and not (dummy_run and skip_attn_for_dummy_run):
+             assert slot_mappings is not None
+             slot_mappings_by_layer = build_slot_mappings_by_layer(
+                 slot_mappings, self.kv_cache_config
+diff --git a/vllm/v1/worker/gpu/model_states/mamba_hybrid.py b/vllm/v1/worker/gpu/model_states/mamba_hybrid.py
+index 8ce343200251..5f20d482e698 100644
+--- a/vllm/v1/worker/gpu/model_states/mamba_hybrid.py
++++ b/vllm/v1/worker/gpu/model_states/mamba_hybrid.py
+@@ -252,8 +252,13 @@ class MambaHybridModelState(DefaultModelState):
+         ubatch_idx: int = 0,
+         model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
+     ) -> dict[str, Any]:
+-        assert ubatch_idx == 0, "DBO is not supported"
+         assert model_specific_attn_metadata is None
++        # Both microbatches of a step are prepared before either runs, so what
++        # differs between them must not stay in a buffer of this object. Split
++        # steps are eager: no CUDA graph holds on to such a buffer's address.
++        is_ubatch = input_batch.ubatch_of is not None
++        whole, first_row = input_batch.ubatch_of or (input_batch, 0)
++        assert not is_ubatch or cudagraph_mode == CUDAGraphMode.NONE
+         if cudagraph_mode == CUDAGraphMode.FULL:
+             num_reqs = input_batch.num_reqs_after_padding
+             num_tokens = input_batch.num_tokens_after_padding
+@@ -295,6 +300,8 @@ class MambaHybridModelState(DefaultModelState):
+             num_accepted_tokens[: input_batch.num_reqs] = self.num_accepted_tokens_gpu[
+                 input_batch.idx_mapping
+             ]
++            if is_ubatch:
++                num_accepted_tokens = num_accepted_tokens.clone()
+ 
+             # GDN uses >= 0 to select spec-decode rows, so non-decode rows
+             # need the -1 sentinel. Decode rows without drafts stay spec rows:
+@@ -322,13 +329,16 @@ class MambaHybridModelState(DefaultModelState):
+             aligned_index_builders = []
+             for group_idx, group_id in enumerate(ctx.mamba_group_ids):
+                 for group in attn_groups[group_id]:
+-                    builder = group.get_metadata_builder(0)
++                    builder = group.get_metadata_builder(ubatch_idx)
+                     if hasattr(builder, "mamba_aligned_state_indices"):
+                         aligned_index_builders.append((group_idx, builder))
+             if aligned_index_builders:
++                # The state of a request is in the block of the step's last token
++                # from the start of the step (`preprocess_state`), also for the
++                # microbatch that ends before that token.
+                 all_group_indices = ctx.compute_aligned_state_indices(
+-                    input_batch.seq_lens, num_reqs
+-                )
++                    whole.seq_lens, first_row + num_reqs
++                )[:, first_row:]
+                 assert ctx.aligned_state_indices is not None
+                 for group_idx, builder in aligned_index_builders:
+                     aligned = all_group_indices[group_idx]
+@@ -365,6 +375,7 @@ class MambaHybridModelState(DefaultModelState):
+             model_specific_attn_metadata=mamba_attn_metadata,
+             for_cudagraph_capture=for_capture,
+             rswa_prefix_lens=input_batch.prompt_lens,
++            ubatch_idx=ubatch_idx,
+         )
+         if self._use_replayssm_trackers:
+             self._replayssm_query_start_loc = None
+diff --git a/vllm/v1/worker/gpu/spec_decode/speculator.py b/vllm/v1/worker/gpu/spec_decode/speculator.py
+index c47591785c3e..f2a2a15042bc 100644
+--- a/vllm/v1/worker/gpu/spec_decode/speculator.py
++++ b/vllm/v1/worker/gpu/spec_decode/speculator.py
+@@ -220,8 +220,14 @@ class DraftModelSpeculator(BaseSpeculator):
+         self.dp_size = vllm_config.parallel_config.data_parallel_size
+         self.dp_rank = vllm_config.parallel_config.data_parallel_rank
+         self.dcp_size = vllm_config.parallel_config.decode_context_parallel_size
+-        if vllm_config.parallel_config.use_ubatching:
++        parallel_config = vllm_config.parallel_config
++        if (
++            parallel_config.use_ubatching
++            and parallel_config.dbo_schedule != "all-reduce-overlap"
++        ):
+             # A microbatched target forward builds only per-microbatch metadata.
++            # Under all-reduce-overlap that is the odd prefill step, which has no
++            # metadata to pass on; decode steps run whole and still share theirs.
+             self.can_reuse_target_attn_metadata = False
+ 
+         self.eplb_state: EplbState | None = None
+@@ -446,8 +452,8 @@ class DraftModelSpeculator(BaseSpeculator):
+     def _build_drafter_attn_metadata(
+         self,
+         input_batch: InputBatch,
+-        attn_metadata: dict[str, Any],
+-        slot_mappings: dict[str, torch.Tensor],
++        attn_metadata: dict[str, Any] | None,
++        slot_mappings: dict[str, torch.Tensor] | None,
+         cg_mode: CUDAGraphMode = CUDAGraphMode.NONE,
+         for_capture: bool = False,
+     ) -> tuple[dict[str, Any], dict[str, torch.Tensor]]:
+@@ -456,7 +462,7 @@ class DraftModelSpeculator(BaseSpeculator):
+         builders from the block tables and slot mappings the target prepared.
+         Must run before draft decode steps overwrite the slot mappings.
+         """
+-        if self.can_reuse_target_attn_metadata:
++        if self.can_reuse_target_attn_metadata and attn_metadata is not None:
+             return attn_metadata, slot_mappings
+         block_tables = tuple(
+             block_table[: input_batch.num_reqs_after_padding]
+diff --git a/vllm/v1/worker/gpu/ubatch_utils.py b/vllm/v1/worker/gpu/ubatch_utils.py
+index 2d11555dfa3a..fd53165447f4 100644
+--- a/vllm/v1/worker/gpu/ubatch_utils.py
++++ b/vllm/v1/worker/gpu/ubatch_utils.py
+@@ -69,7 +69,7 @@ def create_ubatch_slices(
+     on a request boundary instead, so each microbatch stays a uniform decode.
+     `uniform_token_count` must be agreed across DP ranks.
+     """
+-    split_point = None
++    split_point = _chunk_split_point(input_batch) if num_ubatches == 2 else None
+     if uniform_token_count is not None and uniform_token_count > 1:
+         num_tokens = input_batch.num_tokens_after_padding
+         reqs_per_ubatch = num_tokens // (uniform_token_count * num_ubatches)
+@@ -96,6 +96,42 @@ def create_ubatch_slices(
+     ]
+ 
+ 
++def _chunk_split_point(input_batch: InputBatch, chunk: int = 64) -> int | None:
++    """The start of the chunk in the middle of the batch, counted from the first
++    token of the request it is in: the recurrent kernels then work on the chunks
++    of the whole step, and prefix-cache checkpoints stay on their grid. One chunk
++    earlier where a checkpoint would be the first microbatch's last token.
++    None, for the plain midpoint, when nothing would be left before it."""
++    middle = input_batch.num_tokens_after_padding // 2
++    starts = input_batch.query_start_loc_np
++    row = int(np.searchsorted(starts, middle, side="right")) - 1
++    offset = (middle - int(starts[row])) // chunk * chunk
++    for rows in (input_batch.mamba_prefill_checkpoints or {}).values():
++        if row in rows and 0 < rows[row][0] == offset:
++            offset -= chunk
++            break
++    return int(starts[row]) + offset or None
++
++
++def _slice_checkpoints(
++    input_batch: InputBatch, ubatch_slice: UBatchSlice
++) -> dict[int, dict[int, tuple[int, int]]] | None:
++    """The prefix-cache checkpoints within a microbatch, by its own rows and
++    counted from the first token it has of their requests."""
++    requests, tokens = ubatch_slice.request_slice, ubatch_slice.token_slice
++    sliced: dict[int, dict[int, tuple[int, int]]] = {}
++    for group_id, rows in (input_batch.mamba_prefill_checkpoints or {}).items():
++        for row, (offset, block_id) in rows.items():
++            begin = int(input_batch.query_start_loc_np[row])
++            first = max(begin, tokens.start)
++            if first < begin + offset <= tokens.stop:
++                sliced.setdefault(group_id, {})[row - requests.start] = (
++                    begin + offset - first,
++                    block_id,
++                )
++    return sliced or None
++
++
+ def _slice_input_batch(
+     input_batch: InputBatch,
+     ubatch_slice: UBatchSlice,
+@@ -117,8 +153,8 @@ def _slice_input_batch(
+     inputs are views of the full batch's buffers.
+ 
+     The sub-batch describes the forward pass only. Sampling runs once over the
+-    merged batch, so `logits_indices`, `cu_num_logits` and the draft-token
+-    fields are carried over unchanged and must not be read off a sub-batch.
++    merged batch, so `logits_indices`, `cu_num_logits` and `num_draft_tokens`
++    are carried over unchanged and must not be read off a sub-batch.
+     """
+     assert not ubatch_slice.is_empty(), f"Ubatch slice {ubatch_slice} is empty"
+ 
+@@ -195,6 +231,13 @@ def _slice_input_batch(
+         query_start_loc_np=query_start_loc_np,
+         seq_lens=seq_lens,
+         seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
++        ubatch_of=(input_batch, req_start),
++        mamba_prefill_checkpoints=_slice_checkpoints(input_batch, ubatch_slice),
++        num_draft_tokens_per_req=(
++            None
++            if input_batch.num_draft_tokens_per_req is None
++            else input_batch.num_draft_tokens_per_req[req_start:req_stop]
++        ),
+         dcp_local_seq_lens=dcp_local_seq_lens,
+         num_computed_tokens_np=input_batch.num_computed_tokens_np[req_start:req_stop],
+         prefill_len_np=input_batch.prefill_len_np[req_start:req_stop],

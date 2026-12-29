@@ -1,0 +1,22 @@
+A rank that fails in a step ends its process, unless the engine hears of the error from it.
+
+Of a step's workers only one answers. In any other, vLLM logged the error and took the next step, while the other
+ranks were still waiting in this one. From then on every all-reduce had the numbers of two steps in it: wrong
+answers for everybody, and no other sign. Now the worker ends, its Spark's server with it, and the others stop
+because they lose their neighbour.
+
+diff --git a/vllm/v1/executor/multiproc_executor.py b/vllm/v1/executor/multiproc_executor.py
+index 9dc7769bf1ed..ddf15ab47931 100644
+--- a/vllm/v1/executor/multiproc_executor.py
++++ b/vllm/v1/executor/multiproc_executor.py
+@@ -1284,6 +1284,10 @@ class WorkerProc:
+             # containing its string representation before transport.
+             if output_rank is None or self.rank == output_rank:
+                 self.handle_output(e, call_id)
++            else:
++                # Nobody would hear of it. The other ranks still wait for this one's
++                # part of their sums, and would take that of the next step for it.
++                raise
+ 
+     @staticmethod
+     def setup_proc_title_and_log_prefix(enable_ep: bool) -> None:

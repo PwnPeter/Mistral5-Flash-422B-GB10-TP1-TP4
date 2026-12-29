@@ -1,0 +1,79 @@
+Opus W9 0336, plus a bounded prefill before graph capture on fixed KV.
+
+--- a/vllm/v1/executor/multiproc_executor.py
++++ b/vllm/v1/executor/multiproc_executor.py
+@@ -143,6 +143,17 @@
+                 self.set_exception(e)
+
+
++def _import_model_module(model_config) -> None:
++    """LAB: the workers load weights meanwhile. What fails here fails again where vLLM
++    needs the module, and is reported there."""
++    from vllm.model_executor.model_loader import get_model_architecture
++
++    try:
++        get_model_architecture(model_config)
++    except Exception as error:  # noqa: BLE001 - only the time is lost
++        logger.warning("The model's module is imported later: %s", error)
++
++
+ class MultiprocExecutor(Executor):
+     supports_pp: bool = True
+     _next_rpc_id: int = 0
+@@ -256,6 +267,12 @@
+             # Workers must be created before wait_for_ready to avoid
+             # deadlock, since worker.init_device() does a device sync.
+
++            # LAB: the scheduler of this process imports the model's module too, which takes
++            # seconds, and would do so only once everything else is done. A node without an
++            # engine (`--headless`) has no scheduler.
++            if self.monitor_workers:
++                _import_model_module(self.vllm_config.model_config)
++
+             # Wait for all local workers to be ready.
+             self.workers = WorkerProc.wait_for_ready(unready_workers)
+
+--- a/vllm/v1/worker/gpu_worker.py
++++ b/vllm/v1/worker/gpu_worker.py
+@@ -173,7 +173,7 @@
+
+
+ @contextmanager
+-def _short_profile(worker: "Worker"):
++def _short_profile(worker: "Worker", *, vision: bool = True):
+     """Fixed KV only. Keep the longest step and one example of every layer kind."""
+     if os.environ.get("VLLM_ML5_SHORT_PROFILE") != "1":
+         yield
+@@ -190,7 +190,7 @@
+     last = trunk.layers[short - 1]
+     reads = last.next_wide_reads
+     images = worker.model_config.multimodal_config
+-    profile_image = images is not None and not images.skip_mm_profiling
++    profile_image = vision and images is not None and not images.skip_mm_profiling
+     try:
+         if profile_image:
+             side = 16 * model.vision_args.patch_size * model.vision_args.spatial_merge_size
+@@ -1221,6 +1221,23 @@
+             # A workspace resize after capture frees what the graphs point at.
+             with startup_timing.phase("ML5 workspace and sampler warmup"):
+                 warmup_kernels(self.model_runner, self.execute_model, self.sample_tokens)
++                if (
++                    os.environ.get("VLLM_ML5_SHORT_PROFILE") == "1"
++                    and os.environ.get("VLLM_ML5_OVERLAP_GATHER") == "2"
++                    and not self.cache_config.enable_extensible_kv_cache
++                    and not self.parallel_config.enable_dbo
++                    and self.model_runner.max_num_tokens >= 6500
++                ):
++                    from .gpu.warmup import run_mixed_prefill_decode_warmup
++
++                    # Real scheduler metadata exercises the GDP checkpoint stores
++                    # that dummy profiling bypasses. Reuse its bounded layer set.
++                    with startup_timing.phase("ML5 first prefill"):
++                        run_mixed_prefill_decode_warmup(
++                            self.model_runner, self.execute_model, self.sample_tokens, 6500,
++                            mixed_step_context=_short_profile(self, vision=False),
++                            prefill_only_fallback=True,
++                        )
+         if self.cache_config.enable_extensible_kv_cache:
+             kv_cache = self.model_runner.extensible_kv_cache
+             assert kv_cache is not None

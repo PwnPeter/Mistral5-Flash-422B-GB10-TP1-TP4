@@ -1,0 +1,48 @@
+Warm the ratio-one K3 slot mapper and replay actual BF12 launches after b12x preparation.
+
+--- a/vllm/v1/attention/backends/mla/compressor_utils.py
++++ b/vllm/v1/attention/backends/mla/compressor_utils.py
+@@ -42,7 +42,12 @@
+         cp_interleave: int
+ 
+     @staticmethod
+-    @triton.jit(do_not_specialize=["block_table_stride"])
++    @triton.jit(
++        do_not_specialize=["block_table_stride"],
++        do_not_specialize_on_alignment=[
++            "slot_mapping_ptr", "query_start_loc_ptr", "seq_lens_ptr", "block_table_ptr",
++        ],
++    )
+     def kernel(
+         # [num_tokens]
+         compressed_slot_mapping_ptr,
+--- a/vllm/models/kimi_k3/common/dsa_cache.py
++++ b/vllm/models/kimi_k3/common/dsa_cache.py
+@@ -89,6 +89,15 @@
+             dtype=torch.int64,
+             device=self.device,
+         )
++        # Flash maps packed pages even at ratio 1, outside the generic warmup.
++        if self.slot_mapping_buffer.is_cuda:
++            loc = torch.arange(2, dtype=torch.int32, device=self.device)
++            get_compressed_slot_mapping(
++                1, self.slot_mapping_buffer[:1], loc, loc[1:].contiguous(),
++                loc[:1, None], self.kv_cache_spec.block_size, compress_ratio=1,
++                dcp_world_size=self.dcp_world_size,
++                cp_interleave=self.cp_kv_cache_interleave_size,
++            )
+ 
+     def build(
+         self,
+--- a/vllm/v1/worker/gpu_worker.py
++++ b/vllm/v1/worker/gpu_worker.py
+@@ -1327,6 +1327,9 @@
+             rocm_aiter_ops.log_untuned_gemm_shapes()
+ 
+         wait_for_async_model_load(self.model_runner.model)
++        from ml5_spark.projections import warm_bf12
++        with startup_timing.phase("ML5 serving GEMV"):
++            warm_bf12(self.get_model())
+         startup_timing.dump()
+ 
+         # All warmup is done — start monitoring for unexpected JIT

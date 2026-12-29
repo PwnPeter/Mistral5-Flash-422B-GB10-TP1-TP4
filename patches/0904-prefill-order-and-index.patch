@@ -1,0 +1,57 @@
+--- a/vllm/model_executor/kernels/attention/dsa/b12x_index.py
++++ b/vllm/model_executor/kernels/attention/dsa/b12x_index.py
+@@ -20,7 +20,7 @@
+ PAGE, DIM, PADDED_HEADS = 64, 128, 32
+ MIN_ROWS = 512  # queries: each SM takes 16 at a time, and fewer would leave many idle
+ ROWS = 1536  # of the trial: two rounds on each of 48 SMs
+-LONG = (8192, 16384, 24576, 49152, 65536)  # the numbers of keys of the trial
++LONG = (8192, 16384, 24576, 49152, 65536, 102400)  # the numbers of keys of the trial
+
+
+ @functools.cache
+--- a/vllm/model_executor/layers/fused_moe/b12x.py
++++ b/vllm/model_executor/layers/fused_moe/b12x.py
+@@ -2,6 +2,7 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """b12x modular tensor-parallel fused MoE backend."""
+
++import os
+ from collections.abc import Iterable
+ from contextvars import ContextVar
+ from typing import Any
+@@ -35,9 +36,15 @@
+     reuse_packed_weight_storage,
+ )
+
+-# One eager scoring forward at a time. Leave the normal plans and CUDA graphs alone.
+ score_in_order = ContextVar("score_in_order", default=False)
+ FIXED_ORDER_ROWS = 512
++_ORDER_PREFILL = os.getenv("VLLM_ML5_ORDER_PREFILL") == "1"
++
++
++def _ordered(rows: int) -> bool:
++    # Keep all decode graphs (up to 16 users x 4 rows) on the normal plan.
++    return score_in_order.get() or (_ORDER_PREFILL and 64 < rows <= FIXED_ORDER_ROWS)
++
+
+ _B12X_MOE_MODES: dict[
+     tuple[torch.dtype | str | None, torch.dtype | str | None],
+@@ -922,7 +929,7 @@
+         activation: MoEActivation,
+     ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
+         del N, global_num_experts, local_num_experts, expert_tokens_meta
+-        fixed_order = score_in_order.get()
++        fixed_order = _ordered(M)
+         nbytes = max(
+             _b12x_scratch_nbytes(
+                 self._plan(
+@@ -970,8 +977,8 @@
+         topk_weights = _normalize_topk_weights(topk_weights)
+
+         def run(prepared: Any, topk_ids: torch.Tensor, output: torch.Tensor) -> None:
+-            fixed_order = score_in_order.get()
+             rows = int(hidden_states.shape[0])
++            fixed_order = _ordered(rows)
+             lot = FIXED_ORDER_ROWS if fixed_order else max(rows, 1)
+             for first in range(0, rows, lot):
+                 some = slice(first, first + lot)

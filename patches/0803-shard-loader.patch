@@ -1,0 +1,61 @@
+Quantize only the aligned blocks owned by this TP rank.
+
+--- a/vllm/models/mistral/mistral_large5/nvidia/model.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/model.py
+@@ -888,6 +888,25 @@
+     return torch.cat((weight, added), dim)
+ 
+ 
++def _local_mxfp8(
++    tensor: torch.Tensor, dim: int, rank: int, world: int
++) -> tuple[torch.Tensor, torch.Tensor]:
++    """Only convert complete local 32-value blocks. Keep the loader's global coordinates."""
++    width, tail = divmod(tensor.shape[dim], world)
++    if world == 1 or tail or (dim == 1 and width % 32):
++        return _synthesize_mxfp8(tensor)
++    values, scales = _synthesize_mxfp8(tensor.narrow(dim, rank * width, width))
++
++    def global_view(part: torch.Tensor) -> torch.Tensor:
++        shape = list(part.shape)
++        shape[dim] *= world
++        result = part.new_zeros(shape)
++        result.narrow(dim, rank * part.shape[dim], part.shape[dim]).copy_(part)
++        return result
++
++    return global_view(values), global_view(scales)
++
++
+ def prepare_ml5_weights(
+     root: nn.Module,
+     packed_modules_mapping: dict[str, list[str]],
+@@ -898,13 +917,14 @@
+     quantize the weights of MXFP8 layers, which are stored in BF16 next to their
+     `qscale_weight`."""
+     split_sizes = _split_sizes(root, packed_modules_mapping)
+-    mxfp8_layers: set[str] = set()
++    mxfp8_layers: dict[str, tuple[int, int]] = {}
+     gdp_layers: set[str] = set()  # MXFP8 layers of which no checkpoint has scales
+     for name, module in root.named_modules():
+         if isinstance(module, LinearBase) and module.weight.dtype == MXFP8_VALUE_DTYPE:
+             parent, dot, leaf = name.rpartition(".")
+             shards = packed_modules_mapping.get(leaf, [leaf])
+-            mxfp8_layers.update(f"{parent}{dot}{shard}" for shard in shards)
++            for shard in shards:
++                mxfp8_layers[f"{parent}{dot}{shard}"] = module.tp_rank, module.tp_size
+             if (
+                 hasattr(root.get_submodule(parent), "wqkv_gate")
+                 or leaf in _LATENT_PROJECTIONS
+@@ -923,7 +943,12 @@
+         if layer not in mxfp8_layers:
+             yield mapped_name, tensor
+         elif (_TRUNK_TO_MXFP8 or layer in gdp_layers) and leaf == "weight":
+-            qweight, qscale = _synthesize_mxfp8(tensor)
++            if mapped_name in split_sizes:
++                qweight, qscale = _local_mxfp8(
++                    tensor, split_sizes[mapped_name][0], *mxfp8_layers[layer]
++                )
++            else:
++                qweight, qscale = _synthesize_mxfp8(tensor)
+             yield f"{layer}.weight", qweight
+             yield f"{layer}.weight_scale", qscale
+         elif layer not in pending:

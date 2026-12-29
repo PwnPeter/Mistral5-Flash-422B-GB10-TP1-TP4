@@ -1,0 +1,159 @@
+Use bit-exact BF12 + CSR projection reads on short batches. GDP reads the compact sign/mantissa and exponent planes in place inside the convolution kernel.
+
+--- a/vllm/models/mistral/mistral_large5/nvidia/moe.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/moe.py
+@@ -8,6 +8,7 @@
+ from typing import Literal, assert_never
+ 
+ import torch
++from ml5_spark.projections import project
+ from ml5_spark import pager
+ from torch import nn
+ from transformers import PreTrainedConfig
+@@ -453,7 +454,7 @@
+         if self.streamed:
+             self.experts.prefetch(router_input, self.gate)
+             return None
+-        router_logits, _ = self.gate(router_input)
++        router_logits = project(self.gate, router_input)
+         return torch.ops.vllm.ml5_ask_for_experts(router_logits, id(self))
+ 
+     def _routing_asked_for(self, **routing) -> tuple[torch.Tensor, torch.Tensor]:
+@@ -485,7 +486,7 @@
+             routed_input = gather_routed(routed_input)
+         else:
+             if router_logits is None:
+-                router_logits, _ = self.gate(router_input)
++                router_logits = project(self.gate, router_input)
+             if routed_input is None:
+                 routed_input, _ = self.routed_expert_down_proj(down_proj_input)
+         if not self.streamed:
+--- a/vllm/models/mistral/mistral_large5/nvidia/prefetch.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/prefetch.py
+@@ -19,6 +19,7 @@
+ from functools import partial
+ 
+ import torch
++from ml5_spark.projections import project
+ from ml5_spark import sm121
+ from torch import nn
+ 
+@@ -146,10 +147,10 @@
+     tight = FUSE_ROCE and mixer.shape[0] <= 16
+     if dbo_enabled() or (mixer.shape[0] <= MAX_ROWS and not tight):
+         mixer = _prefetch_all_reduce(mixer, window)
+-        return mixer, moe.gate(shortcut)[0], moe.routed_expert_down_proj(rows)[0]
++        return mixer, project(moe.gate, shortcut), moe.routed_expert_down_proj(rows)[0]
+     side.wait_stream(main)
+     with torch.cuda.stream(side):
+-        logits = moe.gate(shortcut)[0]
++        logits = project(moe.gate, shortcut)
+         latent = moe.routed_expert_down_proj(rows)[0]
+     mixer = tensor_model_parallel_all_reduce(mixer)
+     main.wait_stream(side)
+--- a/vllm/models/mistral/mistral_large5/nvidia/indexer.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/indexer.py
+@@ -6,6 +6,7 @@
+ from typing import Any
+ 
+ import torch
++from ml5_spark.projections import project
+ import torch.nn.functional as F
+ from torch import nn
+ from transformers import PreTrainedConfig
+@@ -658,9 +659,9 @@
+ 
+     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+         q_in = self.q_input_norm(hidden_states)
+-        q, _ = self.wq_b(q_in)
++        q = project(self.wq_b, q_in)
+         q = q.view(-1, self.n_heads, self.head_dim)
+-        kw, _ = self.wk_weights_proj(hidden_states)
++        kw = project(self.wk_weights_proj, hidden_states)
+         k, weights = kw.split([self.head_dim, self.n_heads], dim=-1)
+ 
+         if self.use_fused_fp8:
+--- a/vllm/models/mistral/mistral_large5/nvidia/gdp.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/gdp.py
+@@ -1336,6 +1336,7 @@
+             NULL_BLOCK_ID,
+             query_start_loc=conv_qsl,
+             num_accepted_tokens=num_accepted,
++            planes=getattr(self.w_decay_beta, "_ml5_planes", None),
+         )
+         self._decode(
+             mixed_qkv,
+--- a/vllm/models/mistral/mistral_large5/nvidia/gdp_decode_prep.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/gdp_decode_prep.py
+@@ -102,6 +102,22 @@
+     return tl.where(rows < HEADS, rows, HEADS + (j % UPDATES) * HEADS + j // UPDATES)
+ 
+ 
++@triton.jit
++def _decay_load(weight, sm, pairs, base, index, mask, HAS_PLANES: tl.constexpr):
++    # The uncompressed prefill weight also holds every exponent escape.
++    if not HAS_PLANES:
++        return tl.load(weight, mask, 0.0)
++    else:
++        payload = tl.load(sm + index, mask, 0).to(tl.int32)
++        pair = tl.load(pairs + index // 2, mask, 0).to(tl.int32)
++        code = (pair >> ((index & 1) * 4)) & 15
++        exp = code + tl.load(base)
++        bits = ((payload & 128) << 8) | (exp << 7) | (payload & 127)
++        original = tl.load(weight, mask & (code == 15), 0.0)
++        value = bits.to(tl.uint16).to(tl.bfloat16, bitcast=True)
++        return tl.where(mask & (code != 15), value, original)
++
++
+ @triton.jit(do_not_specialize=("num_proj_programs",))
+ def _gdn_decode_prep_gemv_kernel(
+     x_ptr: tl.tensor,
+@@ -120,6 +136,10 @@
+     weight_ptr: tl.tensor,
+     stride_weight: tl.tensor,
+     out_ptr: tl.tensor,
++    sm_ptr: tl.tensor,
++    pairs_ptr: tl.tensor,
++    base_ptr: tl.tensor,
++    HAS_PLANES: tl.constexpr,
+     null_block_id: tl.tensor,
+     num_proj_programs: tl.tensor,
+     DIM: tl.constexpr,
+@@ -169,7 +189,8 @@
+     for k0 in tl.range(0, K, BLOCK_K):
+         ks = k0 + tl.arange(0, BLOCK_K)
+         mask = ks < K
+-        acc += tl.load(w_base + ks, mask, 0.0).to(tl.float32) * tl.load(
++        w = _decay_load(w_base + ks, sm_ptr, pairs_ptr, base_ptr, row * K + ks, mask, HAS_PLANES)
++        acc += w.to(tl.float32) * tl.load(
+             h_base + ks, mask, 0.0
+         ).to(tl.float32)
+     tl.store(
+@@ -329,6 +350,7 @@
+     semaphores: torch.Tensor | None = None,
+     query_start_loc: torch.Tensor | None = None,
+     num_accepted_tokens: torch.Tensor | None = None,
++    planes: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+ ) -> tuple[torch.Tensor, torch.Tensor]:
+     """Run width-4 silu `causal_conv1d_update` on `mixed_qkv` in place and
+     project `hidden_states @ decay_beta_weight.T` into `(decay, beta)` views
+@@ -417,6 +439,8 @@
+         num_proj_programs = num_tokens * num_rows
+         _gdn_decode_prep_gemv_kernel[(num_proj_programs + num_seqs * num_conv_blocks,)](
+             *common_args,
++            *(planes if planes is not None else (None, None, None)),
++            planes is not None,
+             null_block_id,
+             num_proj_programs,
+             num_warps=8,
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -486,6 +486,8 @@
+                 language_model.logits_processor.keep_head_in_bf12(
+                     language_model.lm_head
+                 )
++            from ml5_spark.projections import prepare
++            prepare(language_model)
+             gc.collect()
+             torch.accelerator.empty_cache()
+         time_after_load = time.perf_counter()

@@ -1,0 +1,83 @@
+--- a/vllm/models/mistral/mistral_large5/nvidia/prefetch.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/prefetch.py
+@@ -33,6 +33,17 @@
+ 
+ FUSE_ROCE = sm121.FUSE_ROCE
+ FUSE_MIXER = FUSE_ROCE and os.environ.get("VLLM_ML5_FUSE_MIXER") == "1"
++# Doorbell-first overlap works on ring4, direct (TP3 triangle) and chain3.
++# Override VLLM_ML5_CHAIN_MIXER_ROWS (e.g. "" or "3,12") to ablate chain3 buckets.
++_TOPOLOGY = os.environ.get("SPARKNET_ROCE_TOPOLOGY")
++_CHAIN_ROWS_RAW = os.environ.get("VLLM_ML5_CHAIN_MIXER_ROWS")
++_CHAIN_ROWS = (
++    frozenset(range(1, 17))
++    if _CHAIN_ROWS_RAW is None
++    else frozenset(int(s) for s in _CHAIN_ROWS_RAW.split(",") if s)
++)
++if not _CHAIN_ROWS.issubset(range(1, 17)):
++    raise ValueError("chain mixer rows must be in 1..16")
+ ENABLED = sm121.PREFETCH_BYTES > 0 or FUSE_ROCE
+ OVERLAP_SHORTCUT = os.environ.get("VLLM_ML5_OVERLAP_SHORTCUT", "0") == "1"
+ # Beyond this, kernels are bound by compute and the prefetch only takes L2 from them.
+@@ -94,9 +105,15 @@
+         _Side.mlps += [layer.mlp] * len(ahead)
+ 
+ 
++def mixer_overlap(rows: int) -> bool:
++    if _TOPOLOGY == "chain3":
++        return rows in _CHAIN_ROWS
++    return True
++
++
+ def fuse_mixer(rows: int) -> bool:
+     return (
+-        FUSE_MIXER and OVERLAP_SHORTCUT and 0 < rows <= 16
++        FUSE_MIXER and OVERLAP_SHORTCUT and 0 < rows <= 16 and mixer_overlap(rows)
+         and not torch.compiler.is_compiling() and not dbo_enabled()
+         and get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.PIECEWISE
+     )
+@@ -160,23 +177,23 @@
+     # In a step that is cut in two, the other half computes during the all-reduce.
+     # For the tight decode graphs run the actual projections instead of
+     # pulling the same weights through L2 in a second kernel.
+-    tight = FUSE_ROCE and mixer.shape[0] <= 16
++    tight = FUSE_ROCE and mixer.shape[0] <= 16 and mixer_overlap(mixer.shape[0])
+     if dbo_enabled() or (mixer.shape[0] <= MAX_ROWS and not tight):
+         mixer = _prefetch_all_reduce(mixer, window)
+         return mixer, project(moe.gate, shortcut), moe.routed_expert_down_proj(rows)[0]
+     return project_beside(tensor_model_parallel_all_reduce, mixer, moe, shortcut, rows)
+ 
+ 
+ def project_beside(reduce, mixer, moe, shortcut, rows):
+-    """The main branch may consume the reduced mixer directly in the wide read."""
++    """Launch the RoCE doorbell first on main, then run router and latent projections on side."""
+     side, main = _Side.stream, current_stream()
+     assert side is not None
+     side.wait_stream(main)
+     try:
++        result = reduce(mixer)
+         with torch.cuda.stream(side):
+             logits = project(moe.gate, shortcut)
+             latent = moe.routed_expert_down_proj(rows)[0]
+-        result = reduce(mixer)
+     finally:
+         main.wait_stream(side)
+     logits.record_stream(main)
+@@ -206,11 +223,13 @@
+     side, main = _Side.stream, current_stream()
+     assert side is not None
+     side.wait_stream(main)
+-    with torch.cuda.stream(side):
+-        logits = local_router_logits(moe.gate, shortcut)
+-        latent = moe.routed_expert_down_proj(shortcut)[0]
+-    mixer = scatter(mixer)
+-    main.wait_stream(side)
++    try:
++        mixer = scatter(mixer)
++        with torch.cuda.stream(side):
++            logits = local_router_logits(moe.gate, shortcut)
++            latent = moe.routed_expert_down_proj(shortcut)[0]
++    finally:
++        main.wait_stream(side)
+     logits.record_stream(main)
+     latent.record_stream(main)
+     return mixer, logits, latent

@@ -1,0 +1,29 @@
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -490,6 +490,14 @@
+             prepare(language_model)
+             gc.collect()
+             torch.accelerator.empty_cache()
++            # Profile runs precede kernel_warmup and can exercise the full
++            # bucket or sequence-parallel slices on either model.
++            from ml5_spark.warmup import prepare_mxfp8
++
++            prepare_mxfp8(
++                (language_model, getattr(self.speculator, "model", None)),
++                self.max_num_tokens,
++            )
+         time_after_load = time.perf_counter()
+
+         self.model_memory_usage = m.consumed_memory
+--- a/vllm/model_executor/warmup/b12x_warmup.py
++++ b/vllm/model_executor/warmup/b12x_warmup.py
+@@ -97,6 +97,9 @@
+     )
+     # The drafter is outside the target's module tree, and its projection is wider.
+     models = (worker.get_model(), worker.get_draft_model())
++    from ml5_spark.warmup import prepare_mxfp8
++
++    prepare_mxfp8(models, max(token_counts))
+     units = _collect_warmup_units(
+         torch.nn.ModuleList(model for model in models if model is not None),
+         token_counts,

@@ -1,0 +1,108 @@
+Admit long prompts together, then keep one aligned suffix per request for a common final step.
+
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ import itertools
++import os
+ import time
+ from collections import defaultdict, deque
+ from collections.abc import Iterable, Sequence
+@@ -167,6 +168,7 @@
+             self.scheduler_config.long_prefill_token_threshold_adaptive
+         )
+         self.max_model_len = vllm_config.model_config.max_model_len
++        self.ml5_batch_long = os.getenv("VLLM_ML5_BATCH_LONG") == "1"
+         self.enable_kv_cache_events = (
+             self.kv_events_config is not None
+             and self.kv_events_config.enable_kv_cache_events
+@@ -809,6 +811,52 @@
+             num_new_tokens = end - num_computed_tokens
+         return max(num_new_tokens, 0)
+ 
++    def _long_prefill_limits(self, budget: int) -> dict[str, int]:
++        # Only group an otherwise idle burst. Never hold an existing decode,
++        # wait for future arrivals or reserve cache for an unadmitted request.
++        count = len(self.running) + len(self.waiting)
++        block = self.cache_config.block_size
++        if (
++            not 2 <= count <= min(4, self.max_num_active_reqs)
++            or budget < count * 2 * block
++            or self.connector is not None
++            or self._pause_state != PauseState.UNPAUSED
++            or self.scheduler_config.long_prefill_token_threshold
++            or not self.scheduler_config.enable_chunked_prefill
++        ):
++            return {}
++        batch = [*self.running, *self.waiting]
++        if any(
++            r.num_prompt_tokens < 32768 or r.num_computed_tokens >= r.num_prompt_tokens
++            or r.num_output_tokens or r.has_encoder_inputs or r.max_tokens == 1
++            or r.status not in (RequestStatus.RUNNING, RequestStatus.WAITING)
++            or r.num_preemptions
++            for r in batch
++        ):
++            return {}
++        left = sum(r.num_prompt_tokens - r.num_computed_tokens for r in batch)
++        if left <= budget:
++            return {}
++        tail = max(2, self.num_prefill_lookahead)
++        first = budget
++        if self.waiting:
++            cache = self.kv_cache_manager
++            need = sum(cache.get_request_remaining_blocks(r, block) for r in batch)
++            if need + cache.watermark_blocks > cache.get_num_free_blocks():
++                return {}
++            # Give each newcomer at least one block in the admission step.
++            first = (budget // block - count + 1) * block
++
++        # Full-width chunks in FCFS order retain the single-request index and
++        # gather paths. Stop short of sampling until all suffixes fit together.
++        return {
++            r.request_id: min(
++                first if not i or not self.waiting else block,
++                max(0, (r.num_prompt_tokens - tail) // block * block - r.num_computed_tokens),
++            )
++            for i, r in enumerate(batch)
++        }
++
+     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
+         self.current_step += 1
+         # NOTE(woosuk) on the scheduling algorithm:
+@@ -882,6 +930,10 @@
+             num_running + num_waiting
+         )
+ 
++        limits = (
++            self._long_prefill_limits(min(token_budget, input_budget - 4 * draft_slots))
++            if self.ml5_batch_long and not defer_prefills else None
++        )
+         # Score one prompt per step, including every chunk of a long label read.
+         scoring = False
+         # First, schedule the RUNNING requests.
+@@ -935,6 +987,12 @@
+                 - request.num_computed_tokens
+                 - self.num_sampled_tokens_per_step,
+             )
++
++            if limits:
++                num_new_tokens = min(num_new_tokens, limits.get(request.request_id, num_new_tokens))
++                if not num_new_tokens:
++                    req_index += 1
++                    continue
+ 
+             # Apply Mamba alignment before encoder caps.
+             if self.need_mamba_block_aligned_split:
+@@ -1559,6 +1617,10 @@
+                         # we can stop the scheduling here.
+                         break
+ 
++                    if limits and not num_computed_tokens:
++                        request_token_budget = min(
++                            request_token_budget, limits.get(request_id, request_token_budget)
++                        )
+                     num_new_tokens = min(num_new_tokens, request_token_budget)
+                     assert num_new_tokens > 0
+ 

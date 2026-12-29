@@ -1,0 +1,94 @@
+--- a/vllm/model_executor/warmup/b12x_warmup.py
++++ b/vllm/model_executor/warmup/b12x_warmup.py
+@@ -94,6 +94,15 @@
+             name,
+         )
+     del units  # warmup closures retain one original weight per signature
++    if (os.environ.get("VLLM_ML5_ORDER_PREFILL") == "1"
++            or os.environ.get("VLLM_ML5_SP_MXFP8_GDP_AG") == "1"):
++        torch.backends.cuda.preferred_blas_library("cublaslt")
++        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = (False, False)
++    if os.environ.get("VLLM_ML5_SP_MXFP8_GDP_AG") == "1":
++        from ml5_spark.spatial import prepare_gdp
++        from vllm.distributed.parallel_state import get_tp_group
++
++        prepare_gdp(models[0], get_tp_group())
+     if os.environ.get("VLLM_ML5_STRANDS") == "1":
+         from ml5_spark import strands
+         from vllm.distributed.parallel_state import get_tp_group
+--- a/vllm/models/mistral/mistral_large5/nvidia/gdp.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/gdp.py
+@@ -1708,6 +1708,7 @@
+         positions: torch.Tensor,
+         hidden_states: torch.Tensor,
+         qkv_gate_input: torch.Tensor | QuantizedActivation,
++        sp_logits: torch.Tensor | None = None,
+     ) -> torch.Tensor:
+         """Gated DeltaNet reads no positions. `qkv_gate_input` is wqkv_gate's input:
+         hidden_states, or the same tensor pre-quantized."""
+@@ -1721,7 +1722,7 @@
+             dim=-1,
+         )
+         layer_name = _encode_layer_name(self.prefix)
+-        decay_beta = (
++        decay_beta = sp_logits if sp_logits is not None else (
+             torch.ops.vllm.mistral_large5_gdp_decay_beta(
+                 hidden_states,
+                 layer_name=layer_name,
+@@ -1736,8 +1737,9 @@
+         # `new_empty` avoids inserting a memset between `wqkv_gate` and
+         # `gdn_decode_prep` (which would block PDL overlap); `_forward_core`
+         # zeroes any unwritten trailing rows.
++        # Only fused decode reads hidden_states. SP prefill keeps those rows local.
+         output = hidden_states.new_empty(
+-            hidden_states.shape[0], self.output_dim // self.tp_size
++            mixed_qkv.shape[0], self.output_dim // self.tp_size
+         )
+         torch.ops.vllm.mistral_large5_gdp_attention(
+             mixed_qkv,
+--- a/vllm/models/mistral/mistral_large5/nvidia/model.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/model.py
+@@ -435,9 +435,16 @@
+
+         normed: torch.Tensor | None
+         linear_input: torch.Tensor | QuantizedActivation
++        sp_logits = None
+         if gather is not None:
+             normed_mixer = stored_normed(block_input[0])
+-            if local is not None and local.mxfp8_mixer:
++            gdp = getattr(self.self_attn, "_ml5_gdp_gather", None)
++            if gdp is not None and not self.self_attn._use_fused_decode_prep():
++                from ml5_spark.spatial import gather_gdp
++
++                normed = normed_mixer
++                linear_input, sp_logits = gather_gdp(normed, num_tokens, *gdp)
++            elif local is not None and local.mxfp8_mixer:
+                 normed = None
+                 linear_input = gather_mxfp8(normed_mixer, num_tokens)
+             else:
+@@ -460,7 +467,7 @@
+         if isinstance(self.self_attn, MistralGDPAttention):
+             assert normed is not None
+             mixer_output = self.self_attn(
+-                positions, normed, qkv_gate_input=linear_input
++                positions, normed, qkv_gate_input=linear_input, sp_logits=sp_logits
+             )
+         else:
+             mixer_output = self.self_attn(linear_input, normed_hidden_states=normed)
+--- a/vllm/models/mistral/mistral_large5/nvidia/sp_residual.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/sp_residual.py
+@@ -565,6 +565,14 @@
+             local_moe=local_moe,
+             min_tokens=min_tokens,
+         )
++        if (use_mx and layer.spec.is_linear_attention
++                and os.environ.get("VLLM_ML5_SP_MXFP8_GDP_AG") == "1"
++                and os.environ.get("VLLM_ML5_SP_MXFP8_AG") == "1"
++                and takes_gathered_mxfp8(layer.self_attn.wqkv_gate)
++                and layer.self_attn.w_decay_beta.weight.dtype == torch.bfloat16
++                and not getattr(model, "lora_config", None)):
++            layer.self_attn._ml5_gdp_candidate = True
++            layer.self_attn.wqkv_gate._ml5_sp_gather = True
+         if prologue.mxfp8_mixer:
+             mixer._ml5_sp_gather = True
+         if prologue.mxfp8_ffn:

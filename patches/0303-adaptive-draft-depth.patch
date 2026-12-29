@@ -1,0 +1,49 @@
+Choose the MTP depth of each step from how recent drafts fared.
+
+VLLM_ML5_ADAPTIVE_DEPTH=1 turns it on. It picks among the depths of vLLM's own schedule,
+num_speculative_tokens_per_batch_size, so every depth it can pick has its CUDA graphs.
+
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index 7e69aab768aa..8c868df6cf82 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -8,6 +8,8 @@ from dataclasses import replace
+ from math import lcm
+ from typing import Any
+ 
++from ml5_spark import depth
++
+ from vllm.compilation.cuda_graph import CUDAGraphStat
+ from vllm.config import KVEventsConfig, VllmConfig
+ from vllm.distributed.aux_output_connector.connector import (
+@@ -379,6 +381,10 @@ class Scheduler(SchedulerInterface):
+                 vllm_max_batch_size=self.scheduler_config.max_num_seqs,
+                 vllm_num_speculative_tokens=self.num_spec_tokens,
+             )
++        # LAB: choose among the schedule's depths by recent acceptance.
++        self.depth_controller: depth.DepthController | None = None
++        if depth.ENABLED and self.dynamic_sd_lookup is not None:
++            self.depth_controller = depth.DepthController(self.dynamic_sd_lookup[1:])
+ 
+         self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
+ 
+@@ -1968,6 +1974,10 @@ class Scheduler(SchedulerInterface):
+             num_spec_tokens_to_schedule = self.dynamic_sd_lookup[
+                 len(num_scheduled_tokens)
+             ]
++            if self.depth_controller is not None:
++                num_spec_tokens_to_schedule = self.depth_controller.choose(
++                    num_spec_tokens_to_schedule
++                )
+ 
+         scheduler_output = SchedulerOutput(
+             scheduled_new_reqs=new_reqs_data,
+@@ -2787,6 +2797,8 @@ class Scheduler(SchedulerInterface):
+                     num_draft_tokens = num_verified = len(scheduled_spec_token_ids)
+                 num_sampled = self.num_sampled_tokens_per_step
+                 num_accepted = max(len(generated_token_ids) - num_sampled, 0)
++                if self.depth_controller is not None:
++                    self.depth_controller.observe(num_draft_tokens, num_accepted)
+                 num_rejected = len(scheduled_spec_token_ids) - num_accepted
+                 # Rejections roll back num_computed_tokens (and, under async
+                 # scheduling, num_output_placeholders, which covers the spec

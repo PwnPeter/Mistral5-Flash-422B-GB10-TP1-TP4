@@ -1,0 +1,147 @@
+--- a/vllm/model_executor/kernels/linear/mxfp8/b12x.py
++++ b/vllm/model_executor/kernels/linear/mxfp8/b12x.py
+@@ -195,7 +195,8 @@
+                 from ml5_spark.strands import restore
+
+                 weight = restore(weight, layer._ml5_strands)
+-            for tokens in token_counts:
++            # Both heuristic planners key on the next power of two, including for partial chunks.
++            for tokens in sorted({1 << (n - 1).bit_length() for n in token_counts}):
+                 source = torch.zeros(
+                     (tokens, int(packed_weight.in_features)),
+                     dtype=output_dtype,
+@@ -208,9 +209,9 @@
+                     stream=current_stream().cuda_stream,
+                 )
+                 if gather and tokens >= 2048:
+-                    from ml5_spark.spatial import gather_rows
+-
+-                    gathered = gather_rows(source, tokens, lambda data, dim: data)
++                    from ml5_spark.spatial import prepare_gathered
++
++                    gathered = prepare_gathered(weight, tokens, output_dtype)
+                     mxfp8.mm(
+                         gathered, weight, expected_m=tokens, out_dtype=output_dtype
+                     )
+--- a/vllm/model_executor/warmup/b12x_warmup.py
++++ b/vllm/model_executor/warmup/b12x_warmup.py
+@@ -95,7 +95,8 @@
+         )
+     del units  # warmup closures retain one original weight per signature
+     if (os.environ.get("VLLM_ML5_ORDER_PREFILL") == "1"
+-            or os.environ.get("VLLM_ML5_SP_MXFP8_GDP_AG") == "1"):
++            or os.environ.get("VLLM_ML5_SP_MXFP8_GDP_AG") == "1"
++            or os.environ.get("VLLM_ML5_SP_MXFP8_QKV_AG") == "1"):
+         torch.backends.cuda.preferred_blas_library("cublaslt")
+         torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = (False, False)
+     if os.environ.get("VLLM_ML5_SP_MXFP8_GDP_AG") == "1":
+@@ -103,6 +104,11 @@
+         from vllm.distributed.parallel_state import get_tp_group
+
+         prepare_gdp(models[0], get_tp_group())
++    if os.environ.get("VLLM_ML5_SP_MXFP8_QKV_AG") == "1":
++        from ml5_spark.spatial import prepare_qkv
++        from vllm.distributed.parallel_state import get_tp_group
++
++        prepare_qkv(models[0], get_tp_group())
+     if os.environ.get("VLLM_ML5_STRANDS") == "1":
+         from ml5_spark import strands
+         from vllm.distributed.parallel_state import get_tp_group
+--- a/vllm/models/mistral/mistral_large5/nvidia/indexer.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/indexer.py
+@@ -657,11 +657,17 @@
+             skip_topk_buffer_clear=self.use_fused_fp8,
+         )
+
+-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+-        q_in = self.q_input_norm(hidden_states)
+-        q = project(self.wq_b, q_in)
++    def project_rows(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
++        return project(self.wq_b, self.q_input_norm(x)), project(self.wk_weights_proj, x)
++
++    def forward(self, hidden_states: torch.Tensor | tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
++        if isinstance(hidden_states, tuple):
++            q, kw = hidden_states
++            # SparseAttnIndexer reads only the row count and device of its first argument.
++            hidden_states = kw
++        else:
++            q, kw = self.project_rows(hidden_states)
+         q = q.view(-1, self.n_heads, self.head_dim)
+-        kw = project(self.wk_weights_proj, hidden_states)
+         k, weights = kw.split([self.head_dim, self.n_heads], dim=-1)
+
+         if self.use_fused_fp8:
+--- a/vllm/models/mistral/mistral_large5/nvidia/model.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/model.py
+@@ -433,17 +433,29 @@
+         if block_input is None:
+             _, block_input = wide_reads(residual_streams, reads_for(self.input_reads()))
+
+-        normed: torch.Tensor | None
++        normed: torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None
+         linear_input: torch.Tensor | QuantizedActivation
+         sp_logits = None
+         if gather is not None:
+             normed_mixer = stored_normed(block_input[0])
++            from ml5_spark.strands import unpacked_beside
++
++            side = prefetch._Side.stream if _OVERLAP_GATHER else None
+             gdp = getattr(self.self_attn, "_ml5_gdp_gather", None)
++            qkv = getattr(self.self_attn, "_ml5_qkv_gather", None)
+             if gdp is not None and not self.self_attn._use_fused_decode_prep():
+                 from ml5_spark.spatial import gather_gdp
+
+                 normed = normed_mixer
+-                linear_input, sp_logits = gather_gdp(normed, num_tokens, *gdp)
++                with unpacked_beside(self.self_attn.wqkv_gate, side):
++                    linear_input, sp_logits = gather_gdp(normed, num_tokens, *gdp)
++            elif qkv is not None:
++                from ml5_spark.spatial import gather_qkv
++
++                with unpacked_beside(self.self_attn.qkv_proj, side):
++                    linear_input, normed = gather_qkv(
++                        normed_mixer, num_tokens, self.self_attn.indexer, qkv
++                    )
+             elif local is not None and local.mxfp8_mixer:
+                 normed = None
+                 linear_input = gather_mxfp8(normed_mixer, num_tokens)
+--- a/vllm/models/mistral/mistral_large5/nvidia/sp_residual.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/sp_residual.py
+@@ -573,6 +573,17 @@
+                 and not getattr(model, "lora_config", None)):
+             layer.self_attn._ml5_gdp_candidate = True
+             layer.self_attn.wqkv_gate._ml5_sp_gather = True
++        if (use_mx and not layer.spec.is_linear_attention
++                and os.environ.get("VLLM_ML5_SP_MXFP8_QKV_AG") == "1"
++                and os.environ.get("VLLM_ML5_SP_MXFP8_AG") == "1"
++                and layer.self_attn.indexer is not None):
++            attn = layer.self_attn
++            attn._ml5_qkv_candidate = (
++                not getattr(model, "lora_config", None)
++                and takes_gathered_mxfp8(attn.qkv_proj)
++            )
++            if attn._ml5_qkv_candidate:
++                attn.qkv_proj._ml5_sp_gather = True
+         if prologue.mxfp8_mixer:
+             mixer._ml5_sp_gather = True
+         if prologue.mxfp8_ffn:
+--- a/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa.py
+@@ -820,7 +820,7 @@
+     def forward(
+         self,
+         hidden_states: torch.Tensor | QuantizedActivation,
+-        normed_hidden_states: torch.Tensor | None = None,
++        normed_hidden_states: torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None = None,
+     ) -> torch.Tensor:
+         qkv, _ = self.qkv_proj(hidden_states)
+         query, key, value = qkv.split([self.q_size, self.kv_size, self.v_size], dim=-1)
+@@ -830,7 +830,7 @@
+                 if normed_hidden_states is not None
+                 else hidden_states
+             )
+-            assert isinstance(indexer_input, torch.Tensor)
++            assert isinstance(indexer_input, (torch.Tensor, tuple))
+             self.indexer(indexer_input)
+         attn_output = self.attn(query, key, value)
+         output, _ = call_row_parallel(self.o_proj, attn_output)

@@ -1,0 +1,57 @@
+Mistral 5 Flash 422B on NVIDIA DGX Spark GB10 (TP1–TP4) — 100% Native MXFP4 Weights
+Copyright (c) 2026 PwnPeter
+
+All custom SM 12.1a CUDA kernels, lossless MXFP8/Strands projection encoding,
+resident verification scheduling, switchless TP3 open-chain collectives,
+io_uring / pread native NVMe expert paging, container packaging, benchmarks,
+visual assets, and documentation in this repository are Copyright (c) 2026 PwnPeter.
+
+Under the Apache License, Version 2.0 (Sections 4(c) and 4(d)), any
+redistribution or derivative work MUST retain this NOTICE file and preserve
+the attribution to PwnPeter and the upstream projects listed below.
+
+Trademarks: The NVIDIA, DGX Spark, and Mistral AI names and logos shown in
+assets/ belong to their respective owners. They identify the supported
+hardware and model only and do not imply sponsorship or endorsement.
+
+================================================================================
+Upstream & Third-Party Notices
+================================================================================
+
+ml5-spark: Mistral 5 Flash on one to four DGX Sparks without a switch
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This repository holds no model weights. Official checkpoint weights for
+mistralai/NemoChonk-Flash-422B-A24B-Preview are distributed separately under
+Mistral AI's model license.
+
+Included third-party components (each with its own LICENSE and NOTICE):
+
+- third_party/ring-s8: vLLM hunk positions and NCCL context adjusted for GNU
+  patch, derived from getrefined/nemochonk-flash-4x-dgx-spark at 462de7b
+  (Apache-2.0), and its copy of the b12x package from
+  local-inference-lab/flashinfer at 84fa0d61 (Apache-2.0, with BSD-3-Clause
+  and MIT components listed in the archive).
+- third_party/nccl-12df1a11.tar.gz (unchanged): NVIDIA/nccl at 12df1a11
+  (Apache-2.0, with BSD-3-Clause parts; LICENSE.txt inside the archive).
+- third_party/tilelang-0.1.16-*.whl (unchanged): TileLang for arm64 Linux
+  from PyPI (Apache-2.0).
+- third_party/sparknet (modified): christopherowen/dgx-spark-networking v0.9.4
+  at 6838c9b (Apache-2.0), extended with switchless three-node open-chain
+  (chain3) RoCEv2 transport across two ConnectX-7 cables:
+  sparknet/nccl/profiles.py, sparknet/oneshot/_proxy.py,
+  sparknet/oneshot/_roce_proxy.c, sparknet/oneshot/runtime.py,
+  sparknet/oneshot/trace.py, sparknet/topology/nodes.py,
+  sparknet/topology/render.py, sparknet/transport/base.py,
+  tests/oneshot_sim/simulate.c, README.md, and tests/oneshot_sim/README.md.
+
+Adapted sources:
+
+- csrc/ml5_sm121.cu: prefetch instruction, cache policy, and pacing adapted
+  from christopherowen/spark-ds41f (Apache-2.0); wide-residual kernel shape
+  adapted from ericlewis/spark-nemochonk (Apache-2.0).
+- patches/ modify vLLM and b12x (both Apache-2.0). tests/fixtures holds vLLM
+  Python reference files under the Apache-2.0 license.
+- csrc/sparknet_header.py generates device flag-wait code from the bundled
+  Sparknet source.
+- The BF16 MMA fragment mapping follows b12x's MXFP8 Tensor Core GEMV.

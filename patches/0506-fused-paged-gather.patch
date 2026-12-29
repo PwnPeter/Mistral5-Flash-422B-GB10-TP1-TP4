@@ -1,0 +1,83 @@
+Astra W2. Read physical pages directly for a single contiguous request. Draft cache slot refresh is already in 0308.
+
+--- a/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa_triton.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa_triton.py
+@@ -681,6 +681,8 @@
+     kv_row_stride: tl.tensor,
+     s_kv: tl.tensor,
+     rows_ptr: tl.tensor,
++    PAGE: tl.constexpr,
++    PAGE_STRIDE: tl.constexpr,
+     num_rows: tl.tensor,
+     out_ptr: tl.tensor,
+     out_row_stride: tl.tensor,
+@@ -689,7 +691,11 @@
+     row = tl.program_id(0).to(tl.int64)
+     if row >= num_rows:
+         return
+-    idx = tl.load(rows_ptr + row)
++    if PAGE:
++        page = tl.load(rows_ptr + row // PAGE)
++        idx = page.to(tl.int64) * PAGE_STRIDE + row % PAGE
++    else:
++        idx = tl.load(rows_ptr + row)
+     valid = (idx >= 0) & (idx < s_kv)
+     src_off = idx.to(tl.int64) * kv_row_stride
+     dst_base = out_ptr + row * out_row_stride
+@@ -1037,6 +1043,9 @@
+     kv: torch.Tensor,
+     rows: torch.Tensor,
+     out: torch.Tensor | None = None,
++    *,
++    page_size: int = 0,
++    page_stride: int = 0,
+ ) -> torch.Tensor:
+     """Dequantize selected 528-byte FP8 sparse MQA rows into BF16 `[K | V]`
+     rows, writing zeros for row indices outside `[0, kv.shape[0])`."""
+@@ -1052,7 +1061,13 @@
+         f"Expected contiguous 1D int32 rows, got {rows.dtype} shape "
+         f"{tuple(rows.shape)} strides {rows.stride()}"
+     )
+-    num_rows = rows.shape[0]
++    if page_size:
++        # Single contiguous logical span. Read a page ID per CTA directly.
++        assert out is not None and 0 < page_size <= page_stride
++        assert out.shape[0] <= rows.numel() * page_size
++        num_rows = out.shape[0]
++    else:
++        num_rows = rows.shape[0]
+     if out is None:
+         out = torch.empty(
+             (num_rows, 1, 2 * _HEAD_DIM), dtype=torch.bfloat16, device=kv.device
+@@ -1073,6 +1088,8 @@
+         kv.stride(0),
+         kv.shape[0],
+         rows,
++        page_size,
++        page_stride,
+         num_rows,
+         out,
+         out.stride(0),
+--- a/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa.py
+@@ -639,9 +639,17 @@
+             )
+         (workspace,) = current_workspace_manager().get_simultaneous(self.workspace_spec)
+         for chunk in prefill.chunks:
+-            if chunk.rows is None:
+-                chunk.rows = _workspace_rows(chunk, page_size, block_stride_rows)
+-            chunk_kv = self.dequantize_rows(kv, chunk.rows, workspace[: chunk.num_rows])
++            if (self.dequantize_rows is triton_sparse_mqa_fp8_gather_bf16
++                    and chunk.block_table.shape[0] == 1
++                    and chunk.block_table.stride(1) == 1):
++                chunk_kv = triton_sparse_mqa_fp8_gather_bf16(
++                    kv, chunk.block_table[0], workspace[: chunk.num_rows],
++                    page_size=page_size, page_stride=block_stride_rows,
++                )
++            else:
++                if chunk.rows is None:
++                    chunk.rows = _workspace_rows(chunk, page_size, block_stride_rows)
++                chunk_kv = self.dequantize_rows(kv, chunk.rows, workspace[: chunk.num_rows])
+             self.prefill_kernel(
+                 query[chunk.tokens],
+                 chunk_kv,

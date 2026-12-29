@@ -1,0 +1,15 @@
+--- a/vllm/v1/worker/gpu_worker.py
++++ b/vllm/v1/worker/gpu_worker.py
+@@ -1212,6 +1212,12 @@
+         with startup_timing.phase("ML5 kernel warmup"):
+             kernel_warmup(self)
+
++        if os.environ.get("VLLM_ML5_SHORT_PROFILE") == "1":
++            from ml5_spark.warmup import first_request
++
++            with startup_timing.phase("ML5 first-request kernels"):
++                first_request(self.model_runner)
++
+         # An extensible KV cache is sized from the peak of these full-batch
+         # steps, so they also run when JIT warmup is off (enforce_eager).
+         if (

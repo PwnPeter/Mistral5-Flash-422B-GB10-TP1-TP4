@@ -1,0 +1,181 @@
+Adapt Opus W9 0335 to the split FFN planes. Join the latent after the residual and the shared rows after the experts.
+
+--- a/vllm/models/mistral/mistral_large5/nvidia/model.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/model.py
+@@ -19,6 +19,7 @@
+ import math
+ import os
+ from collections.abc import Callable, Iterable, Sequence
++from functools import partial
+ from typing import ClassVar, cast
+
+ import regex as re
+@@ -514,6 +515,8 @@
+             )
+
+         connection = self.attention_wide_residual
++        gather_routed = gather if local is not None and local.local_moe else None
++        later = False
+         if (
+             scatter is not None
+             and prefetch.OVERLAP_SHORTCUT
+@@ -521,9 +524,12 @@
+             and local.local_moe
+             and self.prefetch_windows is not None
+         ):
++            later = gather_routed is not None and self.mlp.takes_rows_later
+             update, router_logits, routed_input = prefetch.shortcut_beside(
+                 scatter, mixer_output, self.mlp, stored_normed(block_input[1])
+             )
++            if later:
++                gather_routed = prefetch.gather_beside(gather_routed, routed_input)
+         else:
+             update = (
+                 maybe_scatter_sublayer(self.self_attn, mixer_output, scatter)
+@@ -565,16 +571,18 @@
+             else:
+                 result = read_ffn(update)
+             residual_streams, (ffn_result,) = result
+-            gather_routed = gather if local is not None and local.local_moe else None
+             if gather is not None:
+                 normed_ffn = stored_normed(ffn_result)
+-                ffn_input: torch.Tensor | QuantizedActivation
++                ffn_input: torch.Tensor | QuantizedActivation | Callable
+                 if local is None or not local.mxfp8_ffn:
+-                    ffn_input = gather(normed_ffn)
++                    ffn_input = partial(gather, normed_ffn) if later else gather(normed_ffn)
+                 elif _OVERLAP_GATHER and gather_routed is not None:
+                     from ml5_spark.spatial import gather_ffn
+
+-                    ffn_input = gather_ffn(normed_ffn, num_tokens)
++                    ffn_input = (
++                        partial(gather_ffn, normed_ffn, num_tokens) if later
++                        else gather_ffn(normed_ffn, num_tokens)
++                    )
+                 else:
+                     ffn_input = gather_mxfp8(normed_ffn, num_tokens)
+             else:
+@@ -838,7 +846,7 @@
+
+ # LAB: VLLM_ML5_TRUNK=mxfp8 serves a BF16-trunk checkpoint (Flash) with the layers
+ # that Nano ships in MXFP8 converted while loading.
+-_OVERLAP_GATHER = os.environ.get("VLLM_ML5_OVERLAP_GATHER") == "1"
++_OVERLAP_GATHER = int(os.environ.get("VLLM_ML5_OVERLAP_GATHER", "0"))
+ _TRUNK_TO_MXFP8 = os.environ.get("VLLM_ML5_TRUNK", "") == "mxfp8"
+ # VLLM_ML5_GDP=mxfp8 also converts the GDP (linear attention) projections, which
+ # Mistral keeps in BF16 in both models: see gdp.py. VLLM_ML5_LATENT=mxfp8 does the
+--- a/vllm/models/mistral/mistral_large5/nvidia/moe.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/moe.py
+@@ -39,7 +39,7 @@
+     int, tuple[nn.Module, torch.cuda.Stream, torch.cuda.Event, torch.cuda.Event]
+ ] = {}
+ _OVERLAP_SHARED_OUT: dict[int, torch.Tensor] = {}
+-_OVERLAP_GATHER = os.environ.get("VLLM_ML5_OVERLAP_GATHER") == "1"
++_OVERLAP_GATHER = int(os.environ.get("VLLM_ML5_OVERLAP_GATHER", "0"))
+
+
+ def _get_shared_expert_stream(device: int) -> torch.cuda.Stream:
+@@ -462,13 +462,17 @@
+         router_logits = project(self.gate, router_input)
+         return torch.ops.vllm.ml5_ask_for_experts(router_logits, id(self))
+
++    @property
++    def takes_rows_later(self) -> bool:
++        return _OVERLAP_GATHER == 2 and self._overlap_shared_experts and not dbo_enabled()
++
+     def _routing_asked_for(self, **routing) -> tuple[torch.Tensor, torch.Tensor]:
+         routed, self.routed = self.routed, None
+         return self.routing_function(**routing) if routed is None else routed
+
+     def forward(
+         self,
+-        ffn_input: torch.Tensor | QuantizedActivation,
++        ffn_input: torch.Tensor | QuantizedActivation | Callable[[], torch.Tensor | QuantizedActivation],
+         router_input: torch.Tensor,
+         down_proj_input: torch.Tensor | QuantizedActivation,
+         *,
+@@ -499,7 +503,7 @@
+                 router_logits = local_router_logits(self.gate, router_input)
+             if routed_input is None:
+                 routed_input, _ = self.routed_expert_down_proj(down_proj_input)
+-            if overlap_shared and _OVERLAP_GATHER and self.up_sharded:
++            if overlap_shared and _OVERLAP_GATHER == 1 and self.up_sharded:
+                 # SP is eager. Keep the intermediate on this stream, local to this call.
+                 shared, side, fork, _ = _OVERLAP_SHARED_REG[id(self)]
+                 torch.cuda.current_stream().record_event(fork)
+@@ -512,7 +516,28 @@
+                 router_logits = project(self.gate, router_input)
+             if routed_input is None:
+                 routed_input, _ = self.routed_expert_down_proj(down_proj_input)
+-        if not self.streamed:
++        if callable(ffn_input):
++            # LocalRouting fires once, after the top-k collective. The caller
++            # retains the local rows through the shared stream's join.
++            router = self.experts.router.custom_routing_function
++            gather = ffn_input
++
++            def send_rows() -> None:
++                nonlocal ffn_input
++                _, side, fork, _ = _OVERLAP_SHARED_REG[id(self)]
++                torch.cuda.current_stream().record_event(fork)
++                side.wait_event(fork)
++                with torch.cuda.stream(side):
++                    ffn_input = gather()
++
++            router.then = send_rows
++            try:
++                routed_output = self.experts(routed_input, router_logits)
++            finally:
++                router.then = None
++            if callable(ffn_input):
++                raise RuntimeError("ML5 local routing did not gather shared rows")
++        elif not self.streamed:
+             routed_output = self.experts(routed_input, router_logits)
+         if overlap_shared:
+             # SP is eager. Its activation can carry two tensors, outside the op schema.
+--- a/vllm/models/mistral/mistral_large5/nvidia/sp_residual.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/sp_residual.py
+@@ -219,6 +219,7 @@
+
+     def __init__(self, route: Callable[..., tuple[torch.Tensor, torch.Tensor]]) -> None:
+         self.route = route
++        self.then: Callable[[], None] | None = None
+
+     def __call__(
+         self,
+@@ -247,6 +248,10 @@
+         )
+         packed = torch.cat([weights.float().view(torch.int32), ids.to(torch.int32)], 1)
+         packed = tensor_model_parallel_all_gather(packed, 0)[:num_tokens]
++        # All ranks post the FFN gathers after routing and before the latent sum.
++        then, self.then = self.then, None
++        if then is not None:
++            then()
+         weights = packed[:, :topk].contiguous().view(torch.float32)
+         return weights, packed[:, topk:].contiguous()
+
+--- a/vllm/models/mistral/mistral_large5/nvidia/prefetch.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/prefetch.py
+@@ -216,6 +216,22 @@
+     return mixer, logits, latent
+
+
++def gather_beside(gather: Callable, latent: torch.Tensor) -> Callable:
++    """Eager SP only. Start after the scatter and join after the residual."""
++    side, main = _Side.stream, current_stream()
++    assert side is not None
++    side.wait_stream(main)
++    with torch.cuda.stream(side):
++        every = gather(latent)
++
++    def arrived(_: torch.Tensor) -> torch.Tensor:
++        main.wait_stream(side)
++        every.record_stream(main)
++        return every
++
++    return arrived
++
++
+ direct_register_custom_op(
+     op_name="ml5_shortcut_all_reduce",
+     op_func=_shortcut_all_reduce,

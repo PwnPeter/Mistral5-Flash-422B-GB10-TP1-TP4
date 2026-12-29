@@ -1,0 +1,271 @@
+Two CUDA kernels of ml5_spark in the ML5 trunk.
+
+VLLM_ML5_SM121_WIDE=1 runs the fused wide-residual write + read + RMSNorm there.
+VLLM_ML5_L2_PREFETCH_MB>0 pulls the next weights into L2 during each trunk all-reduce.
+
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/model.py b/vllm/models/mistral/mistral_large5/nvidia/model.py
+index 5bb584a45cfb..a3ed8cafff0c 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/model.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/model.py
+@@ -82,6 +82,10 @@ from vllm.models.mistral.mistral_large5.nvidia.indexer import (
+ )
+ from vllm.models.mistral.mistral_large5.nvidia.mlp import ClampedReLU2FeedForward
+ from vllm.models.mistral.mistral_large5.nvidia.moe import MistralLatentMoE
++from vllm.models.mistral.mistral_large5.nvidia.prefetch import (
++    ENABLED as PREFETCH_ENABLED,
++)
++from vllm.models.mistral.mistral_large5.nvidia.prefetch import attach_windows
+ from vllm.models.mistral.mistral_large5.nvidia.sp_residual import (
+     LocalPrologue,
+     SPResidual,
+@@ -281,6 +285,9 @@ class MistralLarge5DecoderLayer(nn.Module):
+         self.spec = spec
+         self.layer_idx = layer_idx
+         self.fuse_wide_ar = fuse_wide_ar
++        # LAB: see prefetch.py. Set when this layer does its own all-reduces.
++        self.prefetch_windows: list[int] | None = None
++        reduce_results = not (fuse_wide_ar or PREFETCH_ENABLED)
+         num_streams = config.num_residual_streams
+         max_forget = config.wide_residual_max_forget
+ 
+@@ -300,7 +307,7 @@ class MistralLarge5DecoderLayer(nn.Module):
+                     vllm_config=vllm_config,
+                     config=config,
+                     prefix=f"{prefix}.mlp",
+-                    reduce_results=not self.fuse_wide_ar,
++                    reduce_results=reduce_results,
+                 )
+             else:
+                 self.mlp = ClampedReLU2FeedForward(
+@@ -309,7 +316,7 @@ class MistralLarge5DecoderLayer(nn.Module):
+                     clamp_scale=config.activation_tanh_clamp_scale,
+                     quant_config=vllm_config.quant_config,
+                     prefix=f"{prefix}.mlp",
+-                    reduce_results=not self.fuse_wide_ar,
++                    reduce_results=reduce_results,
+                 )
+ 
+         self.self_attn: MistralGDPAttention | MistralSparseMQAAttention
+@@ -317,7 +324,7 @@ class MistralLarge5DecoderLayer(nn.Module):
+             self.self_attn = MistralGDPAttention(
+                 vllm_config=vllm_config,
+                 prefix=f"{prefix}.self_attn",
+-                reduce_results=not self.fuse_wide_ar,
++                reduce_results=reduce_results,
+             )
+         else:
+             assert topk_indices_buffer is not None, (
+@@ -329,7 +336,7 @@ class MistralLarge5DecoderLayer(nn.Module):
+                 topk_indices_buffer=topk_indices_buffer,
+                 has_indexer=spec.has_indexer,
+                 prefix=f"{prefix}.self_attn",
+-                reduce_results=not self.fuse_wide_ar,
++                reduce_results=reduce_results,
+             )
+ 
+         # Populated by MistralLarge5Model to fuse this block's final write with
+@@ -403,6 +410,7 @@ class MistralLarge5DecoderLayer(nn.Module):
+             if local is not None and num_tokens < local.min_tokens:
+                 local = None
+         reduce_update = self.fuse_wide_ar and not sp_residual
++        windows = None if sp_residual else self.prefetch_windows
+ 
+         def reads_for(reads: tuple[WideRead, ...]) -> tuple[WideRead, ...]:
+             if gather is None:
+@@ -437,6 +445,10 @@ class MistralLarge5DecoderLayer(nn.Module):
+             )
+         else:
+             mixer_output = self.self_attn(linear_input, normed_hidden_states=normed)
++        if windows is not None:
++            mixer_output = torch.ops.vllm.ml5_prefetch_all_reduce(
++                mixer_output, windows[0]
++            )
+ 
+         connection = self.attention_wide_residual
+         update = (
+@@ -508,7 +520,7 @@ class MistralLarge5DecoderLayer(nn.Module):
+                 if routed_output is None:
+                     # Sharded latent up-projection: one tensor holds both outputs.
+                     update, extra_update = shared_output, None
+-                elif reduce_update:
++                elif reduce_update or windows is not None:
+                     update, extra_update = shared_output, routed_output
+                 else:
+                     update, extra_update = routed_output, shared_output
+@@ -516,6 +528,8 @@ class MistralLarge5DecoderLayer(nn.Module):
+                 update = self.mlp(ffn_input)
+                 if scatter is not None:
+                     update = maybe_scatter_sublayer(self.mlp, update, scatter)
++            if windows is not None:
++                update = torch.ops.vllm.ml5_prefetch_all_reduce(update, windows[1])
+ 
+         if self.next_wide_reads is None:
+             if reduce_update:
+@@ -613,6 +627,9 @@ class MistralLarge5Model(nn.Module):
+             )
+ 
+         self.sp_residual = make_sp_residual(vllm_config, self)
++        if PREFETCH_ENABLED and not fuse_wide_ar:
++            assert self.sp_residual is None, "prefetch windows need whole residual rows"
++            attach_windows(self.layers[self.start_layer : self.end_layer])
+ 
+         self.make_empty_intermediate_tensors = (
+             _make_empty_wide_residual_intermediate_tensors_factory(
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/prefetch.py b/vllm/models/mistral/mistral_large5/nvidia/prefetch.py
+new file mode 100644
+index 000000000000..ac4109cb64aa
+--- /dev/null
++++ b/vllm/models/mistral/mistral_large5/nvidia/prefetch.py
+@@ -0,0 +1,100 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""LAB: read weights ahead while a TP all-reduce of the ML5 trunk is on the wire.
++
++Between two Sparks an all-reduce leaves the memory bus idle for tens of microseconds,
++92 times a step, and memory bandwidth is what bounds a decode step. With
++`VLLM_ML5_L2_PREFETCH_MB` above 0 the decoder layer does its own all-reduces through
++one op that first launches, on a side stream, an L2 prefetch of the weights read next.
++The op of the last all-reduce joins the side stream, by when the last prefetch is long
++done: a CUDA graph must not end with a stream that was forked and never joined.
++"""
++
++from collections.abc import Callable, Sequence
++from functools import partial
++
++import torch
++from ml5_spark import sm121
++from torch import nn
++
++from vllm.config.compilation import CUDAGraphMode
++from vllm.distributed import tensor_model_parallel_all_reduce
++from vllm.forward_context import get_forward_context
++from vllm.utils.torch_utils import current_stream, direct_register_custom_op
++
++ENABLED = sm121.PREFETCH_BYTES > 0
++# Beyond this, kernels are bound by compute and the prefetch only takes L2 from them.
++MAX_ROWS = 64
++
++Weights = Callable[[], Sequence[torch.Tensor]]
++
++
++class _Side:
++    """The side stream, and the weights each window reads ahead (None: join)."""
++
++    stream: torch.cuda.Stream | None = None
++    pending = False
++    windows: list[Weights | None] = []
++
++
++def _linear_weight(linear: nn.Module) -> torch.Tensor:
++    packed = getattr(linear, "b12x_mxfp8_packed_weight", None)
++    return linear.weight if packed is None else packed.weight.values
++
++
++def _mixer_weights(layer: nn.Module) -> Sequence[torch.Tensor]:
++    attn = layer.self_attn
++    return [
++        _linear_weight(
++            attn.wqkv_gate if layer.spec.is_linear_attention else attn.qkv_proj
++        )
++    ]
++
++
++def _ffn_weights(layer: nn.Module) -> Sequence[torch.Tensor]:
++    mlp = layer.mlp
++    if layer.spec.is_moe:
++        return [mlp.gate.weight, _linear_weight(mlp.routed_expert_down_proj)]
++    return [_linear_weight(mlp.w1)]
++
++
++def attach_windows(layers: Sequence[nn.Module]) -> None:
++    """Give each layer the window of its mixer's all-reduce and, if any, its FFN's."""
++    _Side.stream = torch.cuda.Stream()
++    _Side.windows = []
++    for layer, following in zip(layers, [*layers[1:], None], strict=True):
++        next_mixer = None if following is None else partial(_mixer_weights, following)
++        ahead = (
++            [next_mixer]
++            if layer.mlp is None
++            else [partial(_ffn_weights, layer), next_mixer]
++        )
++        layer.prefetch_windows = [len(_Side.windows) + i for i in range(len(ahead))]
++        _Side.windows += ahead
++
++
++def _prefetch_all_reduce(x: torch.Tensor, window: int) -> torch.Tensor:
++    side, main = _Side.stream, current_stream()
++    assert side is not None
++    weights = _Side.windows[window]
++    # A piecewise graph is cut between windows, which would part a fork from its join.
++    if (
++        weights is not None
++        and x.shape[0] <= MAX_ROWS
++        and get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.PIECEWISE
++    ):
++        side.wait_stream(main)
++        sm121.launch_prefetch(side.cuda_stream, sm121.plan_prefetch(weights()))
++        _Side.pending = True
++    x = tensor_model_parallel_all_reduce(x)
++    if weights is None and _Side.pending:
++        main.wait_stream(side)
++        _Side.pending = False
++    return x
++
++
++direct_register_custom_op(
++    op_name="ml5_prefetch_all_reduce",
++    op_func=_prefetch_all_reduce,
++    fake_impl=lambda x, window: torch.empty_like(x),
++)
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/wide_residual.py b/vllm/models/mistral/mistral_large5/nvidia/wide_residual.py
+index 7245a01331c5..ab9dfbcd69a2 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/wide_residual.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/wide_residual.py
+@@ -5,6 +5,7 @@
+ from typing import NamedTuple
+ 
+ import torch
++from ml5_spark import sm121
+ from torch import nn
+ 
+ import vllm.envs as envs
+@@ -17,7 +18,7 @@ from vllm.model_executor.layers.layernorm import RMSNorm
+ from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
+ from vllm.platforms import current_platform
+ from vllm.triton_utils import tl, tldevice, triton
+-from vllm.utils.torch_utils import direct_register_custom_op
++from vllm.utils.torch_utils import current_stream, direct_register_custom_op
+ 
+ 
+ @triton.jit
+@@ -329,6 +330,30 @@ def _fused_wide_write_read_rms_norm(
+             extra_update.shape,
+             extra_update.stride(),
+         )
++    # LAB: one CUDA kernel for every row count, so a row's result never depends on the
++    # batch. It sums the squares in another order than Triton's.
++    if (
++        sm121.WIDE
++        and not (quantize or quantize2)
++        and num_streams == 3
++        and sm121.wide_supported(
++            hidden_size,
++            (streams, update, extra_update, weight, weight2, out, out2, new_streams),
++        )
++    ):
++        reads = [(read_logit, weight, eps, out), (read_logit2, weight2, eps2, out2)]
++        sm121.wide_write_read_rms_norm(
++            current_stream().cuda_stream,
++            streams,
++            update if write else None,
++            extra_update,
++            write_logit,
++            retention_logit,
++            max_forget,
++            new_streams,
++            reads if read2 else reads[:1],
++        )
++        return outputs
+     if not store_normed:
+         out = streams
+     if not store_normed2:

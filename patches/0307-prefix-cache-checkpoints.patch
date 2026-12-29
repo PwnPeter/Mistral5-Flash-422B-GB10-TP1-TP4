@@ -1,0 +1,100 @@
+Prefix-cache checkpoints without a step of their own.
+
+A cached prefix is of use only with the GDP states at its end. With the fused prefill kernel of ring-s8 (0116)
+there was a state only at the end of a step, so one step ended with the prompt's last whole block and another
+computed the few tokens after it. b12x's kernel can store a state on its way: gdp.py now has it do so.
+
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/gdp.py b/vllm/models/mistral/mistral_large5/nvidia/gdp.py
+index b922d4a2199c..297d4312a4eb 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/gdp.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/gdp.py
+@@ -679,6 +679,8 @@ def _run_b12x_gdp_prefill(
+     prefill_has_state: torch.Tensor,
+     prefill_starts: torch.Tensor,
+     output: torch.Tensor,
++    exports_checkpoints: bool = False,
++    checkpoint: MambaPrefillCheckpointMetadata | None = None,
+ ) -> None:
+     from b12x.preparation import PreparationSession
+     from b12x.preparation.types import PreparedCall
+@@ -701,6 +703,18 @@ def _run_b12x_gdp_prefill(
+     num_seqs_t = torch.tensor([num_seqs_i], dtype=torch.int32, device=device)
+     num_tokens_t = torch.tensor([num_tokens_i], dtype=torch.int32, device=device)
+     out_c = output if output.is_contiguous() else output.contiguous()
++    checkpoints = {}
++    if exports_checkpoints:
++        # One compiled kernel for every step: slot 0 and offset 0 where a request has none.
++        slots = torch.full_like(final_idx, null_slot)
++        offsets = torch.zeros_like(final_idx)
++        if checkpoint is not None:  # its rows are the decodes, then these prefills
++            slots = checkpoint.state_indices[-num_seqs_i:].contiguous()
++            offsets = checkpoint.checkpoint_offsets[-num_seqs_i:].contiguous()
++        checkpoints = {
++            "checkpoint_state_indices": slots,
++            "checkpoint_offsets": offsets,
++        }
+ 
+     max_tokens = max(16384, num_tokens_i)
+     max_seqs = max(64, num_seqs_i)
+@@ -721,6 +735,7 @@ def _run_b12x_gdp_prefill(
+         max_slots,
+         max_tokens,
+         max_seqs,
++        exports_checkpoints,
+         inv,
+     )
+     cached = _B12X_GDP_PREFILL_CACHE.get(key)
+@@ -734,7 +749,7 @@ def _run_b12x_gdp_prefill(
+             num_householder=num_householder,
+             qk_l2norm=True,
+             fused_gate=True,
+-            checkpoint_export=False,
++            checkpoint_export=exports_checkpoints,
+             null_state_index=null_slot,
+         )
+         decl = gdp_prefill.plan(caps, invocation=inv)
+@@ -760,6 +775,7 @@ def _run_b12x_gdp_prefill(
+                 num_seqs=num_seqs_t,
+                 num_tokens=num_tokens_t,
+                 output=out_c,
++                **checkpoints,
+             )
+             return PreparedCall(run=lambda: prepared_state.run(binding))
+ 
+@@ -790,6 +806,7 @@ def _run_b12x_gdp_prefill(
+         num_seqs=num_seqs_t,
+         num_tokens=num_tokens_t,
+         output=out_c,
++        **checkpoints,
+     )
+     gdp_prefill.run(
+         binding,
+@@ -846,8 +863,10 @@ class MistralGDPAttention(GatedDeltaNetAttention):
+             if self._cake_supports_windows(width)
+         }
+         self.vllm_config = vllm_config
++        # b12x's kernel stores a state after any 16 tokens as it goes. Exporting
++        # them saves every prompt the short step after its last whole block.
+         self._checkpoint_alignment = gdp_prefill_checkpoint_alignment(
+-            vllm_config, self.prefills_in_cudnn
++            vllm_config, self.prefills_in_cudnn or _GDP_B12X_PREFILL
+         )
+         self._checkpoint_exporter = MambaPrefillCheckpointExporter(
+             state_len=self.conv_kernel_size - 1
+@@ -1655,7 +1674,16 @@ class MistralGDPAttention(GatedDeltaNetAttention):
+                     prefill_has_state,
+                     prefill_starts,
+                     output[num_decode_tokens:],
++                    self._exports_checkpoints,
++                    metadata.checkpoint,
+                 )
++                if metadata.checkpoint is not None:
++                    self._checkpoint_exporter.export(
++                        metadata.checkpoint,
++                        raw_qkv=conv_input,
++                        conv_state=conv_state,
++                        cu_seqlens=query_start_loc,
++                    )
+                 return
+             initial_state = ssm_state[prefill_indices]
+             initial_state[~prefill_has_state] = 0

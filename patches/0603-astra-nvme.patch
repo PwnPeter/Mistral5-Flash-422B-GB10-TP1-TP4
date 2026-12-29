@@ -1,0 +1,84 @@
+Astra W2 V2 native expert packs. Use the existing shortcut scheduling point before the mixer, retaining the on-device drafter.
+
+--- a/vllm/models/mistral/mistral_large5/nvidia/moe.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/moe.py
+@@ -353,8 +353,10 @@
+         self.up_sharded = _LATENT_UP_SHARD
+         self.reduce_combined = reduce_results
+         self.hidden_size = hidden_size
++        self.streamed = uses_wide_residual and bool(os.getenv("ASTRA_STREAM_DIR"))
+         self._overlap_shared_experts = (
+-            os.environ.get("VLLM_ML5_OVERLAP_SHARED_EXPERTS", "0") == "1"
++            not self.streamed
++            and os.environ.get("VLLM_ML5_OVERLAP_SHARED_EXPERTS", "0") == "1"
+             and self.up_sharded
+             and current_platform.is_cuda()
+         )
+@@ -401,12 +403,16 @@
+         self.routed: tuple[torch.Tensor, torch.Tensor] | None = None
+         # A shortcut MoE routes on what the block starts with, so its experts can be
+         # asked for before the block's attention.
+-        self.asks_ahead = pager.pager() is not None and has_shortcut
+-        if self.asks_ahead:
++        self.asks_ahead = self.streamed or (pager.pager() is not None and has_shortcut)
++        factory = FusedMoEFactory
++        if self.streamed:
++            from astra_stream.runtime import StreamedExperts
++            factory = StreamedExperts
++        elif self.asks_ahead:
+             _PAGED_MOES[id(self)] = self
+             routing_function = self._routing_asked_for
+ 
+-        self.experts = FusedMoEFactory(
++        self.experts = factory(
+             num_experts=num_experts,
+             top_k=config.num_experts_per_tok,
+             hidden_size=latent_size,
+@@ -442,8 +448,11 @@
+                 torch.cuda.Event(enable_timing=False),
+             )
+ 
+-    def ask_for_experts(self, router_input: torch.Tensor) -> torch.Tensor:
++    def ask_for_experts(self, router_input: torch.Tensor) -> torch.Tensor | None:
+         """Have the experts of these tokens read. Returns the router's logits, for `forward`."""
++        if self.streamed:
++            self.experts.prefetch(router_input, self.gate)
++            return None
+         router_logits, _ = self.gate(router_input)
+         return torch.ops.vllm.ml5_ask_for_experts(router_logits, id(self))
+ 
+@@ -464,7 +473,13 @@
+     ) -> tuple[torch.Tensor | None, torch.Tensor]:
+         """Returns (routed, shared). With the up-projection sharded, routed is None
+         and shared holds both: reduced here, or partial for the caller to reduce."""
+-        if gather_routed is not None:
++        if self.streamed:
++            if gather_routed is not None or scatter is not None:
++                raise RuntimeError("Astra V2 requires unsharded residuals")
++            routed_input, _ = self.routed_expert_down_proj(down_proj_input)
++            shared_output = self.shared_experts(ffn_input)
++            routed_output = self.experts(routed_input)
++        elif gather_routed is not None:
+             router_logits = local_router_logits(self.gate, router_input)
+             routed_input, _ = self.routed_expert_down_proj(down_proj_input)
+             routed_input = gather_routed(routed_input)
+@@ -473,7 +488,8 @@
+                 router_logits, _ = self.gate(router_input)
+             if routed_input is None:
+                 routed_input, _ = self.routed_expert_down_proj(down_proj_input)
+-        routed_output = self.experts(routed_input, router_logits)
++        if not self.streamed:
++            routed_output = self.experts(routed_input, router_logits)
+         if (
+             self._overlap_shared_experts
+             and scatter is None
+@@ -501,7 +517,8 @@
+             routed_output = scatter(routed_output)
+         routed_output = self.routed_expert_norm(routed_output)
+         routed_output, _ = self.routed_expert_up_proj(routed_output)
+-        shared_output = self.shared_experts(ffn_input)
++        if not self.streamed:
++            shared_output = self.shared_experts(ffn_input)
+         if self.up_sharded:
+             if scatter is not None or gather_routed is not None:
+                 raise RuntimeError(

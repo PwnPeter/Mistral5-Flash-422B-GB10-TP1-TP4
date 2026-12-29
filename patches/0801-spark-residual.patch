@@ -1,0 +1,344 @@
+Opus 0318 adapted to Astra. Keep local residual rows, route locally and overlap shared experts even with b12x MXFP8 inputs.
+
+--- a/vllm/models/mistral/mistral_large5/nvidia/model.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/model.py
+@@ -493,11 +493,22 @@
+             )
+ 
+         connection = self.attention_wide_residual
+-        update = (
+-            maybe_scatter_sublayer(self.self_attn, mixer_output, scatter)
+-            if scatter is not None
+-            else mixer_output
+-        )
++        if (
++            scatter is not None
++            and prefetch.OVERLAP_SHORTCUT
++            and local is not None
++            and local.local_moe
++            and self.prefetch_windows is not None
++        ):
++            update, router_logits, routed_input = prefetch.shortcut_beside(
++                scatter, mixer_output, self.mlp, stored_normed(block_input[1])
++            )
++        else:
++            update = (
++                maybe_scatter_sublayer(self.self_attn, mixer_output, scatter)
++                if scatter is not None
++                else mixer_output
++            )
+         extra_update: torch.Tensor | None = None
+         if self.mlp is not None:
+             assert self.ffn_wide_residual is not None
+@@ -680,7 +691,9 @@
+ 
+         self.sp_residual = make_sp_residual(vllm_config, self)
+         if PREFETCH_ENABLED and not fuse_wide_ar:
+-            assert self.sp_residual is None, "prefetch windows need whole residual rows"
++            assert self.sp_residual is None or not self.sp_residual.fused_linears, (
++                "prefetch windows leave no sum to fuse"
++            )
+             attach_windows(self.layers[self.start_layer : self.end_layer])
+ 
+         self.make_empty_intermediate_tensors = (
+--- a/vllm/models/mistral/mistral_large5/nvidia/moe.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/moe.py
+@@ -55,7 +55,7 @@
+     layer_id: int,
+ ) -> torch.Tensor:
+     shared_experts, side_s, fork_ev, done_ev = _OVERLAP_SHARED_REG[layer_id]
+-    main_s = torch.cuda.current_stream(ffn_input.device)
++    main_s = torch.cuda.current_stream(dep.device)
+     main_s.record_event(fork_ev)
+     side_s.wait_event(fork_ev)
+     with torch.cuda.stream(side_s):
+@@ -481,8 +481,10 @@
+             shared_output = self.shared_experts(ffn_input)
+             routed_output = self.experts(routed_input)
+         elif gather_routed is not None:
+-            router_logits = local_router_logits(self.gate, router_input)
+-            routed_input, _ = self.routed_expert_down_proj(down_proj_input)
++            if router_logits is None:
++                router_logits = local_router_logits(self.gate, router_input)
++            if routed_input is None:
++                routed_input, _ = self.routed_expert_down_proj(down_proj_input)
+             routed_input = gather_routed(routed_input)
+         else:
+             if router_logits is None:
+@@ -493,20 +495,25 @@
+             routed_output = self.experts(routed_input, router_logits)
+         if (
+             self._overlap_shared_experts
+-            and scatter is None
+-            and gather_routed is None
+-            and isinstance(ffn_input, torch.Tensor)
++            and (scatter is None or self.up_sharded)
++            and (isinstance(ffn_input, torch.Tensor) or scatter is not None)
+             # In a microbatched step the other half computes during the all-reduce.
+             and not dbo_enabled()
+         ):
+-            tok = torch.ops.vllm.ml5_shared_experts_fork(
+-                ffn_input, routed_output, id(self)
+-            )
++            # SP is eager. Its activation can carry two tensors, outside the op schema.
++            if isinstance(ffn_input, QuantizedActivation):
++                tok = _ml5_shared_experts_fork(ffn_input, routed_output, id(self))
++                dependency = ffn_input.data
++            else:
++                tok = torch.ops.vllm.ml5_shared_experts_fork(
++                    ffn_input, routed_output, id(self)
++                )
++                dependency = ffn_input
+             routed_output = tensor_model_parallel_all_reduce(routed_output)
+             routed_output = self.routed_expert_norm(routed_output)
+             routed_output, _ = self.routed_expert_up_proj(routed_output)
+             shared_output = torch.ops.vllm.ml5_shared_experts_join(
+-                tok, ffn_input, routed_output, id(self), self.hidden_size
++                tok, dependency, routed_output, id(self), self.hidden_size
+             )
+             combined = shared_output + routed_output
+             if self.reduce_combined:
+@@ -514,18 +521,14 @@
+             return None, combined
+         if self._overlap_shared_experts:
+             routed_output = tensor_model_parallel_all_reduce(routed_output)
+-        if scatter is not None:
++        # A sharded up-projection needs the whole latent on every rank.
++        if scatter is not None and not self.up_sharded:
+             routed_output = scatter(routed_output)
+         routed_output = self.routed_expert_norm(routed_output)
+         routed_output, _ = self.routed_expert_up_proj(routed_output)
+         if not self.streamed:
+             shared_output = self.shared_experts(ffn_input)
+         if self.up_sharded:
+-            if scatter is not None or gather_routed is not None:
+-                raise RuntimeError(
+-                    "VLLM_ML5_LATENT_UP_SHARD does not support the sequence-parallel "
+-                    "residual path"
+-                )
+             combined = shared_output + routed_output
+             if self.reduce_combined:
+                 combined = tensor_model_parallel_all_reduce(combined)
+--- a/vllm/models/mistral/mistral_large5/nvidia/prefetch.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/prefetch.py
+@@ -51,6 +51,8 @@
+ 
+ 
+ def _linear_weight(linear: nn.Module) -> torch.Tensor:
++    if hasattr(linear, "_ml5_strands"):
++        return linear._ml5_strands.data
+     packed = getattr(linear, "b12x_mxfp8_packed_weight", None)
+     return linear.weight if packed is None else packed.weight.values
+ 
+@@ -169,6 +171,29 @@
+     )
+ 
+ 
++def shortcut_beside(
++    scatter: Callable[[torch.Tensor], torch.Tensor],
++    mixer: torch.Tensor,
++    moe: nn.Module,
++    shortcut: torch.Tensor,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++    """The same where each rank has its own rows (sp_residual.py), in eager steps only:
++    the mixer's sum is scattered, and the logits and latent are those of these rows."""
++    from vllm.models.mistral.mistral_large5.nvidia.sp_residual import local_router_logits
++
++    side, main = _Side.stream, current_stream()
++    assert side is not None
++    side.wait_stream(main)
++    with torch.cuda.stream(side):
++        logits = local_router_logits(moe.gate, shortcut)
++        latent = moe.routed_expert_down_proj(shortcut)[0]
++    mixer = scatter(mixer)
++    main.wait_stream(side)
++    logits.record_stream(main)
++    latent.record_stream(main)
++    return mixer, logits, latent
++
++
+ direct_register_custom_op(
+     op_name="ml5_shortcut_all_reduce",
+     op_func=_shortcut_all_reduce,
+--- a/vllm/models/mistral/mistral_large5/nvidia/sp_residual.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/sp_residual.py
+@@ -15,12 +15,17 @@
+   `Sm100GemmRsAr`) skip their TP all-reduce and call `sp_reduce_scatter`.
+ 
+ Smaller steps (decode) run the replicated wide-residual path.
++
++LAB: `_between_sparks` runs the same steps on three or four DGX Sparks, without SM100's
++kernels: every sum over the ranks is an `sp_reduce_scatter`.
+ """
+ 
+ import contextlib
++import os
+ from collections.abc import Callable, Generator, Sequence
+ from contextvars import ContextVar
+ from dataclasses import dataclass, replace
++from types import SimpleNamespace
+ from typing import TYPE_CHECKING, Any
+ 
+ import torch
+@@ -151,9 +156,19 @@
+ 
+ 
+ def takes_gathered_mxfp8(linear: nn.Module | None) -> bool:
+-    """Whether `linear` takes `gather_mxfp8`'s activation: FlashInfer's MXFP8
+-    GEMM, which reads activation scales in the F8_128x4 layout."""
++    """Only readers accepting this backend's activation scale layout are eligible."""
++    setting = os.environ.get("VLLM_ML5_SP_MXFP8_AG")
++    if setting == "0":
++        return False
+     kernel = getattr(getattr(linear, "quant_method", None), "kernel", None)
++    if setting == "1":
++        from vllm.model_executor.kernels.linear.mxfp8.b12x import B12xMxfp8LinearKernel
++
++        return (
++            isinstance(kernel, B12xMxfp8LinearKernel)
++            and not getattr(linear, "requires_unquantized_input", False)
++            and linear.input_size_per_partition % 128 == 0
++        )
+     return (
+         linear is not None
+         and get_input_quant_key(linear) == kMxfp8Dynamic
+@@ -163,10 +178,13 @@
+ 
+ 
+ def gather_mxfp8(x: torch.Tensor, num_tokens: int) -> QuantizedActivation:
+-    """The MXFP8 activation of the gathered `x` (this rank's rows), as a
+-    FlashInfer MXFP8 linear quantizes it: rows are quantized here with
+-    row-major scales, gathered, and swizzled once. A 128x4 scale tile spans
+-    128 rows: per-rank swizzled scales only concatenate when T / tp % 128 == 0."""
++    """Gather compact scales. A swizzled tile can straddle two ranks."""
++    if os.environ.get("VLLM_ML5_SP_MXFP8_AG") == "1":
++        from ml5_spark.spatial import gather_rows
++
++        data, scale = gather_rows(x, num_tokens, tensor_model_parallel_all_gather)
++        return QuantizedActivation(data, scale, x.dtype, data.shape, kMxfp8Dynamic)
++
+     data, scale = mxfp8_e4m3_quantize(x, is_sf_swizzled_layout=False)
+     data = tensor_model_parallel_all_gather(data.view(torch.uint8), 0)[:num_tokens]
+     scale = tensor_model_parallel_all_gather(scale, 0)[:num_tokens]
+@@ -233,16 +251,17 @@
+         return weights, packed[:, topk:].contiguous()
+ 
+ 
+-def unsupported_reason(vllm_config: VllmConfig, model: Any) -> str | None:
+-    """Why this deployment cannot run fused GEMM+RS SP residual, or None."""
++def unsupported_reason(
++    vllm_config: VllmConfig, model: Any, *, fused: bool = True
++) -> str | None:
++    """Why this deployment cannot run (fused GEMM+RS) SP residual, or None."""
+     parallel_config = vllm_config.parallel_config
+     tp_size = parallel_config.tensor_parallel_size
+     reasons = {
+         "not a wide-residual stack": getattr(model.config, "num_residual_streams", 1)
+         <= 1,
+-        "tensor_parallel_size is not in {2, 4, 8, 16}": not (
+-            1 < tp_size <= 16 and 128 % tp_size == 0
+-        ),
++        "tensor_parallel_size is not in {2, 4, 8, 16}": fused
++        and not (1 < tp_size <= 16 and 128 % tp_size == 0),
+         "pipeline parallelism": parallel_config.pipeline_parallel_size > 1,
+         "data parallelism": parallel_config.data_parallel_size > 1,
+         "prefill context parallelism": (
+@@ -254,9 +273,12 @@
+         "torch.compile is enabled": (
+             vllm_config.compilation_config.mode != CompilationMode.NONE
+         ),
+-        "model dtype is not BF16": (vllm_config.model_config.dtype != torch.bfloat16),
+-        "hidden_size is not a multiple of 128": model.config.hidden_size % 128 != 0,
+-        "not an SM100-family CUDA device": not (
++        "model dtype is not BF16": fused
++        and vllm_config.model_config.dtype != torch.bfloat16,
++        "hidden_size is not a multiple of 128": fused
++        and model.config.hidden_size % 128 != 0,
++        "not an SM100-family CUDA device": fused
++        and not (
+             current_platform.is_cuda()
+             and current_platform.is_device_capability_family(100)
+         ),
+@@ -403,6 +425,9 @@
+     unsupported on this deployment."""
+     if getattr(model.config, "num_residual_streams", 1) <= 1:
+         return None
++    min_tokens = int(os.environ.get("VLLM_ML5_SP_RESIDUAL", "0"))
++    if min_tokens > 0 and vllm_config.parallel_config.tensor_parallel_size in (3, 4):
++        return _between_sparks(vllm_config, model, min_tokens)
+ 
+     name = type(model).__name__
+     reason = unsupported_reason(vllm_config, model)
+@@ -473,7 +498,50 @@
+     )
+ 
+ 
+-def _enable_local_prologue(model: Any, name: str, *, min_tokens: int) -> list[Any]:
++def _between_sparks(
++    vllm_config: VllmConfig, model: Any, min_tokens: int
++) -> SPResidual | None:
++    """LAB: SP residual with nothing fused, for steps of at least `min_tokens` tokens.
++
++    The layers must leave their partial sums to the decoder layer, as they do for
++    prefetch.py: it scatters them here. An MoE's latent sum stays whole on every rank,
++    each of which has the up-projection's columns for its share of the latent."""
++    layers = model.layers[model.start_layer : model.end_layer]
++    reason = unsupported_reason(vllm_config, model, fused=False)
++    if reason is None and any(
++        isinstance(m, RowParallelLinear) and m.reduce_results
++        for layer in layers
++        for m in layer.modules()
++    ):
++        reason = "the layers sum their own outputs (VLLM_ML5_L2_PREFETCH_MB is 0)"
++    if reason is None and any(
++        layer.spec.is_moe and not layer.mlp.up_sharded for layer in layers
++    ):
++        reason = "VLLM_ML5_LATENT_UP_SHARD is off"
++    if reason is not None:
++        logger.warning_once("Every rank keeps all residual rows: %s", reason)
++        return None
++    logger.info_once(
++        "Each rank keeps its share of the residual rows in steps of >= %d tokens",
++        min_tokens,
++    )
++    min_tokens = max(min_tokens, 2)  # LocalRouting distinguishes shards by row count.
++    return SPResidual(
++        min_tokens=min_tokens,
++        fused_linears=(),
++        unfused_linears=(),
++        runners=(),
++        gemm_rs=SimpleNamespace(
++            max_M=vllm_config.scheduler_config.max_num_batched_tokens
++        ),
++        local_moe_layers=_enable_local_prologue(
++            model, type(model).__name__, min_tokens=min_tokens,
++            allow_mx=vllm_config.model_config.dtype == torch.bfloat16,
++        ),
++    )
++
++
++def _enable_local_prologue(model: Any, name: str, *, min_tokens: int, allow_mx: bool = True) -> list[Any]:
+     """Attach each block's `LocalPrologue` and wrap custom MoE routers in
+     `LocalRouting`. Returns the layers with local MoE routing enabled."""
+     mxfp8 = 0
+@@ -489,12 +557,18 @@
+                 )
+                 local_moe = True
+                 local_moe_layers.append(layer)
++        # Never change an A16 step into a quantized step at a lower SP threshold.
++        use_mx = allow_mx and min_tokens >= 2048
+         prologue = LocalPrologue(
+-            mxfp8_mixer=takes_gathered_mxfp8(mixer),
+-            mxfp8_ffn=takes_gathered_mxfp8(ffn),
++            mxfp8_mixer=use_mx and takes_gathered_mxfp8(mixer),
++            mxfp8_ffn=use_mx and takes_gathered_mxfp8(ffn),
+             local_moe=local_moe,
+             min_tokens=min_tokens,
+         )
++        if prologue.mxfp8_mixer:
++            mixer._ml5_sp_gather = True
++        if prologue.mxfp8_ffn:
++            ffn._ml5_sp_gather = True
+         if prologue.mxfp8_mixer or prologue.mxfp8_ffn or prologue.local_moe:
+             layer.sp_residual_local_prologue = prologue
+         mxfp8 += prologue.mxfp8_mixer + prologue.mxfp8_ffn

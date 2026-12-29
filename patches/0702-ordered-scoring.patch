@@ -1,0 +1,287 @@
+Adapt Opus W3 0317. Isolate each tagged one-token label read in the scheduler. Only its eager forward selects router-order b12x output.
+
+--- a/vllm/entrypoints/generate/generative_scoring/serving.py
++++ b/vllm/entrypoints/generate/generative_scoring/serving.py
+@@ -281,6 +281,7 @@
+             temperature=0.0,
+             skip_reading_prefix_cache=True,
+             logprob_token_ids=labels,
++            extra_args={"ml5_scoring": True},
+             n=1,
+             watermarking=False,
+         )
+--- a/vllm/v1/request.py
++++ b/vllm/v1/request.py
+@@ -89,6 +89,15 @@
+         self.client_index = client_index
+         self.priority = priority
+         self.sampling_params = sampling_params
++        self.ml5_scoring = bool(
++            sampling_params is not None
++            and sampling_params.max_tokens == 1
++            and sampling_params.logprob_token_ids
++            and sampling_params.prompt_logprobs is None
++            and sampling_params.prompt_logprob_token_ids is None
++            and sampling_params.extra_args
++            and sampling_params.extra_args.get("ml5_scoring") is True
++        )
+         self.pooling_params = pooling_params
+         self.lora_request = lora_request
+         self.structured_output_request = StructuredOutputRequest.from_sampling_params(
+--- a/vllm/v1/core/sched/output.py
++++ b/vllm/v1/core/sched/output.py
+@@ -365,6 +365,7 @@
+     # (non-final prefill chunks, or requests sure to reach max_tokens), so the
+     # drafter can skip proposing them.
+     skip_drafts: bool = False
++    ml5_scoring: bool = False
+ 
+     # Publish these events once this step's worker output is processed, even
+     # when the step schedules no tokens but frees encoder cache entries.
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -882,6 +882,8 @@
+             num_running + num_waiting
+         )
+ 
++        # Score one prompt per step, including every chunk of a long label read.
++        scoring = False
+         # First, schedule the RUNNING requests.
+         req_index = 0
+         while req_index < len(self.running) and token_budget > 0:
+@@ -1113,6 +1115,7 @@
+ 
+             # Schedule the request.
+             scheduled_running_reqs.append(request)
++            scoring = request.ml5_scoring
+             prefill_scheduled |= request.is_prefill_chunk
+             request_id = request.request_id
+             req_to_new_blocks[request_id] = new_blocks
+@@ -1249,6 +1252,8 @@
+                     break
+ 
+                 request = request_queue.peek_request()
++                if scoring or (request.ml5_scoring and num_scheduled_tokens):
++                    break
+                 request_id = request.request_id
+ 
+                 ready_to_schedule = self._handle_blocked_waiting_request(request)
+@@ -1797,6 +1802,7 @@
+                 ):
+                     raise RuntimeError(f"Invalid request status: {request.status}")
+                 scheduled_new_reqs.append(request)
++                scoring = request.ml5_scoring
+ 
+                 if self.lora_config and request.lora_request:
+                     scheduled_loras.add(request.lora_request.lora_int_id)
+@@ -2007,6 +2013,7 @@
+             kv_connector_block_state=kv_connector_block_state,
+             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
+             skip_drafts=not drafts_needed,
++            ml5_scoring=scoring,
+         )
+ 
+         # NOTE(Kuntai): this function is designed for multiple purposes:
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -2020,7 +2020,7 @@
+                 self.lora_config, self.lora_state, req_ids, dummy_run
+             )
+ 
+-        skip_compiled = False
++        skip_compiled = scheduler_output.ml5_scoring
+         if self.is_encoder_decoder and scheduler_output.scheduled_encoder_inputs:
+             # Encoder-decoder models such as Whisper should run eager/non-compiled
+             # when encoder inputs are scheduled, because this step updates
+@@ -2040,6 +2040,7 @@
+             parallel_config=self.parallel_config,
+             allow_ubatching=(
+                 self.ubatch_runner is not None and not skip_attn_for_dummy_run
++                and not scheduler_output.ml5_scoring
+             ),
+             uniform_decode=uniform_tok_count == self.decode_query_len,
+             allow_skip_drafts=scheduler_output.skip_drafts,
+@@ -2354,6 +2355,14 @@
+                     model_output = self.cudagraph_manager.run_pw_graph(
+                         self.model, model_inputs
+                     )
++                elif scheduler_output.ml5_scoring:
++                    from vllm.model_executor.layers.fused_moe.b12x import score_in_order
++
++                    token = score_in_order.set(True)
++                    try:
++                        model_output = self.model(**model_inputs)
++                    finally:
++                        score_in_order.reset(token)
+                 else:
+                     # Eager (NONE): call the raw model directly.
+                     model_output = self.model(**model_inputs)
+--- a/vllm/model_executor/layers/fused_moe/b12x.py
++++ b/vllm/model_executor/layers/fused_moe/b12x.py
+@@ -3,6 +3,7 @@
+ """b12x modular tensor-parallel fused MoE backend."""
+ 
+ from collections.abc import Iterable
++from contextvars import ContextVar
+ from typing import Any
+ 
+ import torch
+@@ -34,6 +35,10 @@
+     reuse_packed_weight_storage,
+ )
+ 
++# One eager scoring forward at a time. Leave the normal plans and CUDA graphs alone.
++score_in_order = ContextVar("score_in_order", default=False)
++FIXED_ORDER_ROWS = 512
++
+ _B12X_MOE_MODES: dict[
+     tuple[torch.dtype | str | None, torch.dtype | str | None],
+     tuple[str, str, str],
+@@ -91,12 +96,12 @@
+     swiglu_limit: float | None,
+     swiglu_alpha: float | None,
+     swiglu_beta: float | None,
+-    **clamp_options: float,
++    **options: float | bool | None,
+ ) -> Any:
+     fused_moe = _require_b12x_fused_moe()
+ 
+     return fused_moe.plan_execution(
+-        **clamp_options,
++        **options,
+         num_tokens=max(int(tokens), 1),
+         num_topk=int(topk),
+         device=prepared.w1_fp4.device,
+@@ -313,7 +318,7 @@
+         self._prepared_experts: Any | None = None
+         self._source_parameters_released = False
+         self._unit_scales: dict[torch.device, torch.Tensor] = {}
+-        self._plans: dict[tuple[int, int, MoEActivation, bool, int], Any] = {}
++        self._plans: dict[tuple[int, int, MoEActivation, bool, int, bool], Any] = {}
+         self._apply_router_weight_on_input = False
+         # LAB: set when only some of the experts are in memory; see ml5_spark/pager.py.
+         self.paged: pager.Layer | None = None
+@@ -736,6 +741,7 @@
+         activation: MoEActivation,
+         apply_router_weight_on_input: bool = False,
+         prepared: Any | None = None,
++        fixed_order: bool = False,
+     ) -> Any:
+         fused_moe = _require_b12x_fused_moe()
+ 
+@@ -746,6 +752,7 @@
+             activation,
+             bool(apply_router_weight_on_input),
+             int(prepared.num_experts),
++            fixed_order,
+         )
+         plan = self._plans.get(key)
+         if plan is not None:
+@@ -770,6 +777,7 @@
+                 **_clamp_options(
+                     activation, self.moe_config.activation_clamped_relu2_limit
+                 ),
++                deterministic_output=fixed_order or None,
+                 frozen=True,
+             )
+         )
+@@ -794,6 +802,10 @@
+                     by_weights.setdefault(id(weights), (weights, []))[1].append(tokens)
+             for weights, counts in by_weights.values():
+                 self.warmup_launches(layer, token_counts=counts, prepared=weights)
++                self.warmup_launches(
++                    layer, token_counts={min(n, FIXED_ORDER_ROWS) for n in counts},
++                    prepared=weights, fixed_order=True,
++                )
+ 
+         return B12xWarmupUnit(
+             name="MoE",
+@@ -824,6 +836,7 @@
+         *,
+         token_counts: Iterable[int],
+         prepared: Any | None = None,
++        fixed_order: bool = False,
+     ) -> int:
+         """Compile one representative launch for every planned regime."""
+         activation = layer.activation
+@@ -844,6 +857,7 @@
+                 swiglu_limit=limit,
+                 swiglu_alpha=alpha,
+                 swiglu_beta=beta,
++                deterministic_output=fixed_order or None,
+                 **_clamp_options(
+                     activation, self.moe_config.activation_clamped_relu2_limit
+                 ),
+@@ -877,6 +891,7 @@
+                 activation=activation,
+                 apply_router_weight_on_input=apply_router_weight_on_input,
+                 prepared=prepared,
++                fixed_order=fixed_order,
+             )
+             scratch = torch.empty(
+                 (_b12x_scratch_nbytes(plan),),
+@@ -907,14 +922,16 @@
+         activation: MoEActivation,
+     ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
+         del N, global_num_experts, local_num_experts, expert_tokens_meta
++        fixed_order = score_in_order.get()
+         nbytes = max(
+             _b12x_scratch_nbytes(
+                 self._plan(
+-                    tokens=M,
++                    tokens=min(M, FIXED_ORDER_ROWS) if fixed_order else M,
+                     topk=topk,
+                     activation=activation,
+                     apply_router_weight_on_input=self._apply_router_weight_on_input,
+                     prepared=prepared,
++                    fixed_order=fixed_order,
+                 )
+             )
+             for prepared in self._all_prepared(M)
+@@ -953,23 +970,29 @@
+         topk_weights = _normalize_topk_weights(topk_weights)
+ 
+         def run(prepared: Any, topk_ids: torch.Tensor, output: torch.Tensor) -> None:
+-            plan = self._plan(
+-                tokens=int(hidden_states.shape[0]),
+-                topk=int(topk_ids.shape[1]),
+-                activation=activation,
+-                apply_router_weight_on_input=bool(apply_router_weight_on_input),
+-                prepared=prepared,
+-            )
+-            _run_b12x_moe_plan(
+-                plan=plan,
+-                scratch=_workspace_as_b12x_scratch(workspace2, plan),
+-                hidden_states=hidden_states,
+-                prepared=prepared,
+-                topk_weights=topk_weights,
+-                topk_ids=topk_ids,
+-                output=output,
+-                unit_scale_contract=self._quant_mode == "w4a16",
+-            )
++            fixed_order = score_in_order.get()
++            rows = int(hidden_states.shape[0])
++            lot = FIXED_ORDER_ROWS if fixed_order else max(rows, 1)
++            for first in range(0, rows, lot):
++                some = slice(first, first + lot)
++                plan = self._plan(
++                    tokens=min(lot, rows - first),
++                    topk=int(topk_ids.shape[1]),
++                    activation=activation,
++                    apply_router_weight_on_input=bool(apply_router_weight_on_input),
++                    prepared=prepared,
++                    fixed_order=fixed_order,
++                )
++                _run_b12x_moe_plan(
++                    plan=plan,
++                    scratch=_workspace_as_b12x_scratch(workspace2, plan),
++                    hidden_states=hidden_states[some] if rows > lot else hidden_states,
++                    prepared=prepared,
++                    topk_weights=topk_weights[some] if rows > lot else topk_weights,
++                    topk_ids=topk_ids[some] if rows > lot else topk_ids,
++                    output=output[some] if rows > lot else output,
++                    unit_scale_contract=self._quant_mode == "w4a16",
++                )
+ 
+         if self.paged is None:
+             run(self._prepared(), topk_ids, output)

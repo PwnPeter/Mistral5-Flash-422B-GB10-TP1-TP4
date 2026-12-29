@@ -1,0 +1,442 @@
+// SPDX-License-Identifier: Apache-2.0
+// SM121 Strands. One warp record holds 16 x 64 values in b12x MMA order.
+// Seven literal words per lane, with a sparse eighth plane for exponent bit 6.
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include <stdint.h>
+#include <stddef.h>
+
+namespace strands {
+struct Args {
+  unsigned* data;
+  uint2* headers;             // lane mask, exclusive end in planes
+  unsigned* planes;
+  const unsigned short* scales;  // [N/16,K/64,8,2], each entry holds two UE8M0 bytes
+  uint4* values;              // [N,K] for pack/unpack only
+  const uint4* x;
+  __nv_bfloat16* y;
+  float* partials;
+  int rows, n, k, splits, warps, deep;
+};
+
+constexpr unsigned high = 0x40404040u;
+constexpr int pack_warps = 4;
+
+// b12x pairs K64 groups within each warp. Its last odd group uses quad*16.
+__device__ __forceinline__ int column(int chunk, int step, int steps, int quad) {
+  if ((steps & 1) && step == steps - 1) return chunk * 64 + quad * 16;
+  return (chunk - (step & 1)) * 64 + quad * 32 + (step & 1) * 16;
+}
+
+__device__ __forceinline__ int index(const Args& a, int tile, int lane) {
+  int chunks = a.k / 64, steps = chunks / (a.splits * a.warps);
+  int col = column(tile % chunks, tile % steps, steps, lane % 4);
+  return ((tile / chunks * 16 + lane / 4) * a.k + col) / 16;
+}
+
+__device__ __forceinline__ int offset(uint2 header, int lane) {
+  return header.y - __popc(header.x & (~0u << lane));
+}
+
+__global__ void encode(Args a) {
+  int tile = blockIdx.x * pack_warps + threadIdx.x / 32, lane = threadIdx.x % 32;
+  if (tile >= a.n * a.k / 1024) return;
+  int at = index(a, tile, lane);
+  uint4 lo = a.values[at], hi = a.values[at + a.k / 2];
+  unsigned w[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+  unsigned plane = 0;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) plane |= ((w[i] >> 6) & 0x01010101u) << i;
+  unsigned mask = __ballot_sync(0xffffffffu, plane != ~0u);
+  if (!lane) a.headers[tile] = {mask, static_cast<unsigned>(__popc(mask))};
+  a.planes[tile * 32 + lane] = plane;
+#pragma unroll
+  for (int i = 0; i < 7; ++i) {
+    unsigned spare = i == 6 ? hi.w >> 1 : hi.w << (6 - i);
+    w[i] = (w[i] & ~high) | (spare & high);
+  }
+  // Pair within a logical warp. Its last odd K64 record is independent.
+  const int steps = a.k / (64 * a.splits * a.warps), step = tile % steps;
+  const bool pair = step < (steps & ~1);
+  const int odd = pair ? (step & 1) : 0;
+  unsigned* p = a.data + (tile - odd) * 224;
+  reinterpret_cast<uint4*>(p)[lane + odd * 32] = make_uint4(w[0], w[1], w[2], w[3]);
+  const int at_lane = pair ? 2 * lane + odd : lane;
+  reinterpret_cast<uint2*>(p + (pair ? 256 : 128))[at_lane] = {w[4], w[5]};
+  p[(pair ? 384 : 192) + at_lane] = w[6];
+}
+
+__global__ void compact(Args a, const unsigned* raw) {
+  int tile = blockIdx.x * pack_warps + threadIdx.x / 32, lane = threadIdx.x % 32;
+  if (tile >= a.n * a.k / 1024) return;
+  uint2 h = a.headers[tile];
+  if (h.x & (1u << lane)) a.planes[offset(h, lane)] = raw[tile * 32 + lane];
+}
+
+struct Record {
+  uint4 a;
+  uint2 b;
+  unsigned c, plane;
+};
+
+struct Trailer {
+  uint2 b;
+  unsigned c;
+};
+
+__device__ __forceinline__ Record fetch(const Args& a, int tile, int lane, uint2 h,
+                                        int step, int steps, Trailer* carry = nullptr) {
+  const bool pair = step < (steps & ~1);
+  const int odd = pair ? (step & 1) : 0;
+  const unsigned* p = a.data + (tile - odd) * 224;
+  Record r;
+  r.a = reinterpret_cast<const uint4*>(p)[lane + odd * 32];
+  if (pair && carry) {
+    if (!odd) {
+      uint4 b = reinterpret_cast<const uint4*>(p + 256)[lane];
+      uint2 c = reinterpret_cast<const uint2*>(p + 384)[lane];
+      r.b = {b.x, b.y};
+      r.c = c.x;
+      *carry = {{b.z, b.w}, c.y};
+    } else {
+      r.b = carry->b;
+      r.c = carry->c;
+    }
+  } else {
+    const int at_lane = pair ? 2 * lane + odd : lane;
+    r.b = reinterpret_cast<const uint2*>(p + (pair ? 256 : 128))[at_lane];
+    r.c = p[(pair ? 384 : 192) + at_lane];
+  }
+  r.plane = ~0u;
+  if (h.x & (1u << lane)) r.plane = a.planes[offset(h, lane)];
+  return r;
+}
+
+__device__ __forceinline__ void expand(const Record& r, unsigned (&w)[8]) {
+  const unsigned data[7] = {r.a.x, r.a.y, r.a.z, r.a.w, r.b.x, r.b.y, r.c};
+  unsigned last = (r.plane >> 1) & high;
+#pragma unroll
+  for (int i = 0; i < 7; ++i) {
+    unsigned v = data[i];
+    last |= i == 6 ? (v & high) << 1 : (v & high) >> (6 - i);
+    w[i] = (v & ~high) | ((r.plane << (6 - i)) & high);
+  }
+  w[7] = last;
+}
+
+__global__ void unpack(Args a) {
+  int tile = blockIdx.x * pack_warps + threadIdx.x / 32, lane = threadIdx.x % 32;
+  if (tile >= a.n * a.k / 1024) return;
+  unsigned w[8];
+  const int steps = a.k / (64 * a.splits * a.warps);
+  expand(fetch(a, tile, lane, a.headers[tile], tile % steps, steps), w);
+  int at = index(a, tile, lane);
+  a.values[at] = make_uint4(w[0], w[1], w[2], w[3]);
+  a.values[at + a.k / 2] = make_uint4(w[4], w[5], w[6], w[7]);
+}
+
+__device__ __forceinline__ unsigned scale_pair(unsigned char scale) {
+  unsigned b = (scale == 0) ? 0x0040u : (scale == 255 ? 0x7fc0u : (static_cast<unsigned>(scale) << 7));
+  return b | (b << 16);
+}
+
+#ifndef ML5_CPU_SHIM
+__device__ __forceinline__ unsigned scaled(unsigned short q, unsigned factor) {
+  unsigned x;
+#ifdef ML5_DIRECT_BF16
+  asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(x) : "h"(q));
+#else
+  // CUDA 13.0 ptxas rejects the direct E4M3-to-BF16 instruction.
+  // Every finite E4M3 value is exactly representable in both FP16 and
+  // BF16. Widen before applying the original BF16 exponent pair.
+  unsigned h;
+  float lo, hi;
+  asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h) : "h"(q));
+  asm("cvt.f32.f16 %0, %1;" : "=f"(lo) : "h"(static_cast<unsigned short>(h & 0xffffu)));
+  asm("cvt.f32.f16 %0, %1;" : "=f"(hi) : "h"(static_cast<unsigned short>(h >> 16)));
+  asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(x) : "f"(hi), "f"(lo));
+#endif
+  asm("mul.bf16x2 %0, %1, %2;" : "=r"(x) : "r"(x), "r"(factor));
+  return x;
+}
+
+__device__ __forceinline__ void tensor_core(float (&c)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
+  asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+               "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+               : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+#else
+__device__ unsigned scaled(unsigned short q, unsigned factor) {
+  unsigned pair = 0;
+  for (int i = 0; i < 2; ++i) {
+    unsigned v = (q >> (8 * i)) & 255, e = (v >> 3) & 15;
+    float f = e ? (1.f + (v & 7) * 0.125f) * __uint_as_float((e + 120) << 23) : (v & 7) / 512.f;
+    float value = (v & 128 ? -f : f) * __uint_as_float(factor << 16);
+    pair |= static_cast<unsigned>(__float2bfloat16_rn(value).bits) << (16 * i);
+  }
+  return pair;
+}
+#endif
+
+__device__ __forceinline__ void prefetch(const void* ptr, int bytes) {
+#ifndef ML5_CPU_SHIM
+  asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" :: "l"(ptr), "r"(bytes));
+#else
+  if ((reinterpret_cast<uintptr_t>(ptr) | bytes) & 15) __builtin_trap();
+#endif
+}
+
+// A PDL successor must use coherent loads after its dependency wait.
+// Only immutable weight records are safe to read before that wait.
+__device__ __forceinline__ uint4 dependent_load(const uint4* src) {
+#ifdef ML5_CPU_SHIM
+  return *src;
+#else
+  // Unlike the immutable weights, activations are produced by the PDL
+  // predecessor. Keep them coherent and below the dependency wait.
+  uint4 x;
+  asm volatile("ld.global.ca.v4.u32 {%0,%1,%2,%3}, [%4];"
+               : "=r"(x.x), "=r"(x.y), "=r"(x.z), "=r"(x.w) : "l"(src) : "memory");
+  return x;
+#endif
+}
+
+__device__ __forceinline__ uint4 load_x(const Args& a, int k, int row, int col, int half) {
+  return dependent_load(a.x + ((row < a.rows ? row : a.rows - 1) * k + col) / 8 + half);
+}
+
+// Logical splits follow the native FP32 reduction tree. Small N can spread
+// splits over SMs, while larger N can finish in shared memory in a single CTA.
+template <int M, bool Across, int K = 0, int S = 0, int W = 0, bool Deep = false>
+__global__ void gemv(Args a) {
+  const int lane = threadIdx.x % 32, warp = threadIdx.x / 32, row = lane / 4, quad = lane % 4;
+  const int k = K ? K : a.k;
+  const int splits = S ? S : a.splits, warps = W ? W : a.warps;
+  const int block = Across ? blockIdx.x / splits : blockIdx.x;
+  const int logical = Across ? (blockIdx.x % splits) * warps + warp : warp;
+  const int chunks = k / 64, steps = chunks / (splits * warps);
+  const int start = logical * steps, base = block * chunks + start;
+  float acc[M][4] = {};
+  // Vector loads for the next record run beside unpack and MMA on this one.
+  Trailer carry;
+  Record next = fetch(a, base, lane, a.headers[base], 0, steps, &carry);
+  constexpr int ahead = Deep ? 2 : 1;
+  Record second_tile;
+  if constexpr (Deep) {
+    static_assert(K / (64 * S * W) >= 5);
+    second_tile = fetch(a, base + 1, lane, a.headers[base + 1], 1, steps, &carry);
+    if (!lane) {
+      // Only immutable weights may move ahead of the PDL wait.
+      prefetch(a.data + (base + 2) * 224, (steps < 6 ? steps - 2 : 4) * 896);
+      prefetch(a.scales + base * 16, steps * 32);
+      const int from = offset(a.headers[base], 0) & ~3;
+      const int end = (a.headers[base + steps - 1].y + 3) & ~3u;
+      if (end > from) prefetch(a.planes + from, (end - from) * 4);
+    }
+  }
+  uint2 lookahead = steps > ahead ? a.headers[base + ahead] : uint2{};
+  int col_next = column(start, 0, steps, quad);
+  unsigned scale_next = a.scales[(block * chunks + col_next / 64) * 16 + row * 2 + (col_next / 32 & 1)];
+  unsigned second_scale = scale_next;
+  cudaGridDependencySynchronize();
+  cudaTriggerProgrammaticLaunchCompletion();
+  uint4 next_x[M][2];
+  if constexpr (Deep) {
+#pragma unroll
+    for (int i = 0; i < 2 * M; ++i)
+      next_x[i / 2][i % 2] = load_x(a, k, i / 2 * 8 + row, col_next, i % 2);
+  }
+#pragma unroll 2
+  for (int step = 0; step < steps; ++step) {
+    const Record now = next;
+    const int col = col_next, later = step + ahead;
+    const unsigned both = scale_next;
+    uint4 current_x[M][2];
+    if (step + 1 < steps) col_next = column(start + step + 1, step + 1, steps, quad);
+    if constexpr (Deep) {
+      next = second_tile;
+      scale_next = second_scale;
+#pragma unroll
+      for (int i = 0; i < 2 * M; ++i) {
+        current_x[i / 2][i % 2] = next_x[i / 2][i % 2];
+        if (step + 1 < steps) next_x[i / 2][i % 2] = load_x(a, k, i / 2 * 8 + row, col_next, i % 2);
+      }
+    }
+    if (later < steps) {
+      const uint2 h = lookahead;
+      if (later + 1 < steps) lookahead = a.headers[base + later + 1];
+      // The next K128 pair shares its two scale bytes and trailer loads.
+      if (!(later & 1)) {
+        const int c = Deep ? column(start + later, later, steps, quad) : col_next;
+        const unsigned scale = a.scales[(block * chunks + c / 64) * 16 + row * 2 + (c / 32 & 1)];
+        if constexpr (Deep) second_scale = scale;
+        else scale_next = scale;
+      }
+      const Record item = fetch(a, base + later, lane, h, later, steps, &carry);
+      if constexpr (Deep) {
+        second_tile = item;
+        // A paired trailer crosses the 896-byte boundary. Fetch both tiles together.
+        if (!lane && !(later & 1) && later + 4 < steps)
+          prefetch(a.data + (base + later + 4) * 224, later + 5 < steps ? 1792 : 896);
+      } else next = item;
+    }
+    unsigned sa = scale_pair(both & 255), sb = scale_pair(both >> 8);
+    unsigned w[8];
+    expand(now, w);
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+      uint4 activation[M];
+#pragma unroll
+      for (int m = 0; m < M; ++m)
+        activation[m] = Deep ? current_x[m][half] : load_x(a, k, m * 8 + row, col, half);
+      unsigned v0 = w[half * 2], v1 = w[half * 2 + 1];
+      unsigned v2 = w[half * 2 + 4], v3 = w[half * 2 + 5];
+      unsigned first[4] = {scaled(v0, sa), scaled(v2, sb), scaled(v0 >> 16, sa), scaled(v2 >> 16, sb)};
+      unsigned second[4] = {scaled(v1, sa), scaled(v3, sb), scaled(v1 >> 16, sa), scaled(v3 >> 16, sb)};
+#pragma unroll
+      for (int m = 0; m < M; ++m) {
+        const uint4 x = activation[m];
+        tensor_core(acc[m], first, x.x, x.y);
+        tensor_core(acc[m], second, x.z, x.w);
+      }
+    }
+  }
+
+  __shared__ float part[W ? (Across ? W : S * W) : 8][M * 4][32];
+#pragma unroll
+  for (int i = 0; i < M * 4; ++i) part[warp][i][lane] = acc[i / 4][i % 4];
+  __syncthreads();
+  int workers = Across ? warps : warps * splits;
+  for (int i = warp; i < M * 4; i += workers) {
+    float sum = 0;
+    for (int s = 0; s < (Across ? 1 : splits); ++s) {
+      int pos = s * warps;
+      float v = 0;
+      if (M == 1 && (warps & 1) == 0) {
+        for (int j = 0; j < warps / 2; ++j)
+          v += part[pos + j][i][lane] + part[pos + j + warps / 2][i][lane];
+      } else {
+        for (int j = 0; j < warps; ++j) v += part[pos + j][i][lane];
+      }
+      sum += v;
+    }
+    const int m = i / 4 * 8 + 2 * quad + i % 2, n = block * 16 + row + ((i >> 1) & 1) * 8;
+    if (m < a.rows) {
+      if (Across) a.partials[((blockIdx.x % splits) * a.rows + m) * a.n + n] = sum;
+      else a.y[m * a.n + n] = __float2bfloat16_rn(sum);
+    }
+  }
+}
+
+// Bind the pinned reduction geometry on all three calibrated schedules.
+// In particular the narrow 384/512 and 2048 paths have no deep variant.
+template <int K, int S, int W>
+auto scheduled(const Args& a) {
+  using Kernel = void (*)(Args);
+  if (a.splits != S || a.warps != W) return Kernel{};
+  if (a.deep) {
+    if constexpr (K / (64 * S * W) >= 5 && S * W <= 8)
+      return a.rows <= 8 ? gemv<1, false, K, S, W, true> : gemv<2, false, K, S, W, true>;
+    return Kernel{};
+  }
+  if constexpr (S > 1)
+    if (a.partials) return a.rows <= 8 ? gemv<1, true, K, S, W> : gemv<2, true, K, S, W>;
+  if constexpr (S * W <= 8)
+    if (!a.partials) return a.rows <= 8 ? gemv<1, false, K, S, W> : gemv<2, false, K, S, W>;
+  return Kernel{};
+}
+
+__global__ void finish_quad(Args a) {
+  cudaGridDependencySynchronize();
+  const int vec = blockIdx.x * 128 + threadIdx.x;
+  const int quads = (a.n * a.rows) >> 2;
+  if (vec >= quads) return;
+  const uint4* src = reinterpret_cast<const uint4*>(a.partials);
+  uint4 raw = dependent_load(src + vec);
+  float s0 = __uint_as_float(raw.x), s1 = __uint_as_float(raw.y);
+  float s2 = __uint_as_float(raw.z), s3 = __uint_as_float(raw.w);
+  for (int s = 1; s < a.splits; ++s) {
+    const uint4 p = dependent_load(src + s * quads + vec);
+    s0 += __uint_as_float(p.x);
+    s1 += __uint_as_float(p.y);
+    s2 += __uint_as_float(p.z);
+    s3 += __uint_as_float(p.w);
+  }
+  struct alignas(8) Bf16Quad {
+    __nv_bfloat162 lo, hi;
+  };
+  reinterpret_cast<Bf16Quad*>(a.y)[vec] = {
+      __floats2bfloat162_rn(s0, s1),
+      __floats2bfloat162_rn(s2, s3),
+  };
+}
+
+__global__ void finish(Args a) {
+  int i = blockIdx.x * 128 + threadIdx.x;
+  if (i >= a.n * a.rows) return;
+  float sum = a.partials[i];
+  for (int s = 1; s < a.splits; ++s) sum += a.partials[i + s * a.n * a.rows];
+  a.y[i] = __float2bfloat16_rn(sum);
+}
+}  // namespace strands
+
+extern "C" int ml5_strands_abi_v2() { return sizeof(strands::Args); }
+
+extern "C" int ml5_strands(void* stream, const strands::Args* args, const unsigned* raw) {
+  using namespace strands;
+  const Args& a = *args;
+  if (a.rows < -2 || a.rows > 16 || a.n <= 0 || a.n % 16 || a.k <= 0 || a.k % 128 ||
+      a.n > 0x7fffffff / a.k || a.warps < 1 || a.warps > 8 || a.splits < 1 || a.splits > 4 ||
+      (a.k / 64) % (a.splits * a.warps) ||
+      (a.k == 5632 && (a.splits != 2 || a.warps != 4))) return cudaErrorInvalidValue;
+  cudaLaunchConfig_t cfg = {};
+  cfg.stream = static_cast<cudaStream_t>(stream);
+  cfg.gridDim = dim3((a.n * a.k / 1024 + pack_warps - 1) / pack_warps);
+  cfg.blockDim = dim3(32 * pack_warps);
+  if (a.rows == -2) return cudaLaunchKernelEx(&cfg, encode, a);
+  if (a.rows == -1) return cudaLaunchKernelEx(&cfg, compact, a, raw);
+  if (a.rows == 0) return cudaLaunchKernelEx(&cfg, unpack, a);
+  bool across = a.partials != nullptr;
+  if ((!across && a.warps * a.splits > 8) || (a.deep && across))
+    return cudaErrorInvalidValue;
+  cfg.gridDim = dim3(a.n / 16 * (across ? a.splits : 1));
+  cfg.blockDim = dim3(32 * a.warps * (across ? 1 : a.splits));
+  cudaLaunchAttribute pdl = {};
+  pdl.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  pdl.val.programmaticStreamSerializationAllowed = 1;
+  cfg.attrs = &pdl;
+  cfg.numAttrs = 1;
+  void (*kernel)(Args) = nullptr;
+  switch (a.k) {
+    case 384: kernel = scheduled<384, 1, 3>(a); break;
+    case 512: kernel = scheduled<512, 1, 4>(a); break;
+    case 640: kernel = scheduled<640, 1, 2>(a); break;
+    case 896: kernel = scheduled<896, 1, 2>(a); break;
+    case 1792: kernel = scheduled<1792, 1, 4>(a); break;
+    case 2048: kernel = scheduled<2048, 4, 8>(a); break;
+    case 2432: kernel = scheduled<2432, 2, 1>(a); break;
+    case 2816: kernel = scheduled<2816, 2, 2>(a); break;
+    case 3840: kernel = scheduled<3840, 2, 3>(a); break;
+    case 5632: kernel = scheduled<5632, 2, 4>(a); break;
+    case 7552: kernel = scheduled<7552, 2, 1>(a); break;
+  }
+  if (!kernel) {
+    if (a.deep) return cudaErrorInvalidValue;
+    kernel = across ? (a.rows <= 8 ? gemv<1, true> : gemv<2, true>)
+                    : (a.rows <= 8 ? gemv<1, false> : gemv<2, false>);
+  }
+  int result = cudaLaunchKernelEx(&cfg, kernel, a);
+  if (result || !across) return result;
+  // Keep the vector PDL epilogue for C1. Wider verification uses the
+  // ordinary stream dependency and full grid of the Wave 12 Astra reader.
+  cfg.blockDim = dim3(128);
+  if (a.rows <= 4) {
+    cfg.gridDim = dim3((a.n * a.rows / 4 + 127) / 128);
+    return cudaLaunchKernelEx(&cfg, finish_quad, a);
+  }
+  cfg.attrs = nullptr;
+  cfg.numAttrs = 0;
+  cfg.gridDim = dim3((a.n * a.rows + 127) / 128);
+  return cudaLaunchKernelEx(&cfg, finish, a);
+}

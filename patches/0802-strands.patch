@@ -1,0 +1,147 @@
+Consume row-local MXFP8 without a second quantization. Reclaim successful Strands weights after b12x warmup.
+
+--- a/vllm/model_executor/kernels/linear/mxfp8/b12x.py
++++ b/vllm/model_executor/kernels/linear/mxfp8/b12x.py
+@@ -6,6 +6,8 @@
+ import os
+ 
+ import torch
++from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
++from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
+ 
+ from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+     MXFP8_BLOCK_SIZE,
+@@ -36,8 +38,32 @@
+ ) -> torch.Tensor:
+     packed_weight = layer.b12x_mxfp8_packed_weight
+ 
++    coded = getattr(layer, "_ml5_strands", None)
++    if isinstance(x, QuantizedActivation):
++        assert x.quant_key == kMxfp8Dynamic and x.orig_dtype == torch.bfloat16
++        if coded is not None:
++            from ml5_spark.strands import restore
++
++            packed_weight = restore(packed_weight, coded)
++        mxfp8 = _import_b12x_mxfp8()
++        assert mxfp8 is not None
++        return mxfp8.mm(
++            (x.data, x.scale), packed_weight, bias=bias,
++            out_dtype=x.orig_dtype, expected_m=x.data.shape[0],
++        )
++
+     input_2d = x.reshape(-1, x.shape[-1]).contiguous()
+     output_shape = [*x.shape[:-1], int(packed_weight.out_features)]
++
++    if coded is not None:
++        from ml5_spark.strands import multiply, restore
++
++        if 1 <= input_2d.shape[0] <= 16 and input_2d.dtype == torch.bfloat16 and input_2d.data_ptr() % 16 == 0:
++            output = multiply(coded, input_2d)
++            if bias is not None:
++                output = output + bias
++            return output.view(*output_shape)
++        packed_weight = restore(packed_weight, coded)
+ 
+     cudnn_scale = getattr(layer, "_cudnn_mxfp8_weight_scale", None)
+     if (
+@@ -129,6 +155,8 @@
+             weight[:out_features, :in_features].detach(),
+             weight_scale[:out_features, :scale_k].detach(),
+         )
++        if hasattr(layer, "_ml5_strands"):
++            del layer._ml5_strands, layer.b12x_mxfp8_packed_weight
+         layer.b12x_mxfp8_packed_weight = reuse_packed_weight_storage(
+             getattr(layer, "b12x_mxfp8_packed_weight", None),
+             packed_weight,
+@@ -156,11 +184,17 @@
+         output_dtype: torch.dtype,
+     ) -> B12xWarmupUnit:
+         packed_weight = layer.b12x_mxfp8_packed_weight
+-        device = torch.device(packed_weight.weight.values.device)
++        device = torch.device(packed_weight.weight.scale_mma.device)
++        gather = getattr(layer, "_ml5_sp_gather", False)
+ 
+         def compile() -> None:
+             mxfp8 = _import_b12x_mxfp8()
+             assert mxfp8 is not None
++            weight = packed_weight
++            if hasattr(layer, "_ml5_strands"):
++                from ml5_spark.strands import restore
++
++                weight = restore(weight, layer._ml5_strands)
+             for tokens in token_counts:
+                 source = torch.zeros(
+                     (tokens, int(packed_weight.in_features)),
+@@ -169,10 +203,17 @@
+                 )
+                 mxfp8.mm(
+                     source,
+-                    packed_weight,
++                    weight,
+                     expected_m=max(1, int(tokens)),
+                     stream=current_stream().cuda_stream,
+                 )
++                if gather and tokens >= 2048:
++                    from ml5_spark.spatial import gather_rows
++
++                    gathered = gather_rows(source, tokens, lambda data, dim: data)
++                    mxfp8.mm(
++                        gathered, weight, expected_m=tokens, out_dtype=output_dtype
++                    )
+ 
+         return B12xWarmupUnit(
+             name="MXFP8",
+@@ -183,6 +224,7 @@
+                 int(packed_weight.padded_in_features),
+                 int(packed_weight.out_features),
+                 output_dtype,
++                gather,
+             ),
+             compile=compile,
+         )
+--- a/vllm/model_executor/warmup/b12x_warmup.py
++++ b/vllm/model_executor/warmup/b12x_warmup.py
+@@ -2,6 +2,7 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """Warm b12x JIT kernels used by a loaded model."""
+ 
++import os
+ from collections import Counter
+ from collections.abc import Iterable
+ from typing import TYPE_CHECKING
+@@ -92,3 +93,9 @@
+             count,
+             name,
+         )
++    del units  # warmup closures retain one original weight per signature
++    if os.environ.get("VLLM_ML5_STRANDS") == "1":
++        from ml5_spark import strands
++        from vllm.distributed.parallel_state import get_tp_group
++
++        strands.prepare([m for m in models if m is not None], get_tp_group())
+--- a/flashinfer/experimental/b12x/gemm/blockscaled/_preparation.py
++++ b/flashinfer/experimental/b12x/gemm/blockscaled/_preparation.py
+@@ -1608,6 +1608,23 @@
+ 
+ 
+ def _fixed_lowering(query, device):
++    # ML5 SP sends exactly the operands produced by the BF16 prefill plan.
++    # Preserve its row hint, SM121 tile and reduction policy after the gather.
++    if (
++        query.recipe == "mxfp8" and query.call_kind == "packed"
++        and query.source_scale_form == "compact" and query.input_dtype == "float8_e4m3fn"
++        and query.output_dtype == "bfloat16" and query.expected_m is None
++        and query.in_features == query.padded_in_features == 5632
++        and query.max_rows >= _MXFP8_PREFILL_MIN_ROWS
++        and device.identity.compute_capability == (12, 1)
++    ):
++        plain = BlockscaledQuery(
++            recipe="mxfp8", num_tokens=query.max_rows,
++            in_features=query.in_features, padded_in_features=query.padded_in_features,
++            out_features=query.out_features, codegen=query.codegen,
++        )
++        return _dense_lowering(plain, BlockscaledConfig(mode="quantized"), device), False
++
+     from b12x.gemm._preparation import _configured_lowering
+     from b12x.gemm._tuning import DenseGemmQuery, TUNING as DENSE_TUNING
+     from ._linear import _use_block_fp8_recipe
