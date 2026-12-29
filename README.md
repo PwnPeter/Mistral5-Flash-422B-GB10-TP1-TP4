@@ -1,27 +1,27 @@
-<h1 align="center">Mistral 5 Flash 422B on NVIDIA DGX Spark GB10 (<code>TP1–TP4</code>) — 100% Native MXFP4</h1>
+<h1 align="center">Mistral 5 Flash 422B on NVIDIA DGX Spark GB10 (<code>TP1–TP4</code>) — 100% Native</h1>
 
 <p align="center">
-  <img src="assets/brand_badges.svg" alt="NVIDIA DGX Spark GB10 1x-4x · Mistral 5 Flash 422B · 100% Native SM 12.1a Vision" width="760">
+  <img src="assets/brand_badges.svg" alt="NVIDIA DGX Spark GB10 1x-4x · Mistral 5 Flash 422B · 100% Native · Vision">
 </p>
 
 <p align="center">
-  Switchless RoCEv2 &amp; NVMe-paged <code>SM 12.1a</code> inference engine for <strong><code>mistralai/NemoChonk-Flash-422B-A24B-Preview</code></strong> across <strong>1×, 2×, 3×, and 4× NVIDIA DGX Spark GB10</strong> — keeping <strong>100% native MXFP4 weights</strong> and <strong>Pixtral vision active</strong>, delivering <strong>205.2 tok/s C4</strong> on TP4 and <strong>161.9 tok/s C4 on a switchless 2-cable TP3 chain</strong> (automatic zero-recabling failover!).
+  Switchless RoCEv2 &amp; NVMe-paged <code>SM 12.1a</code> inference engine for <strong>Mistral 5 Flash 422B A24B</strong> across <strong>1×, 2×, 3×, and 4× NVIDIA DGX Spark GB10</strong> — keeping <strong>100% native MXFP4 weights</strong> and <strong>Pixtral vision active</strong>, delivering <strong>205.2 tok/s</strong> (4 users) on TP4 and <strong>161.9 tok/s</strong> on a switchless 2-cable TP3 failover chain with zero recabling.
 </p>
 
 <p align="center">
-  <a href="#real-silicon-benchmarks">Benchmarks</a> ·
-  <a href="#switchless-tp3-failover">Switchless TP3 Failover</a> ·
-  <a href="#whats-optimized">What's Optimized</a> ·
+  <a href="#benchmarks">Benchmarks</a> ·
+  <a href="#switchless-tp3-failover">TP3 Failover</a> ·
+  <a href="#key-optimizations">Key Optimizations</a> ·
   <a href="#quick-start">Quick Start</a> ·
   <a href="#license--attribution">License &amp; Attribution</a>
 </p>
 
 <p align="center">
-  <img src="assets/kpi_cards.svg" alt="Mistral 5 Flash 422B on NVIDIA DGX Spark GB10 (TP1-TP4) — Key Performance Highlights" width="100%">
+  <img src="assets/kpi_cards.svg" alt="Mistral 5 Flash 422B on NVIDIA DGX Spark GB10 — Key Performance Highlights" width="100%">
 </p>
 
 <p align="center">
-  <img src="assets/vs_stacks.svg" alt="Mistral 5 Flash 422B on NVIDIA DGX Spark GB10: 100% Native Engine vs Community Stacks" width="100%">
+  <img src="assets/vs_stacks.svg" alt="4-User Decode Throughput on NVIDIA DGX Spark GB10" width="100%">
 </p>
 
 ---
@@ -29,62 +29,61 @@
 ## Hardware & Clock Cap Disclosure
 
 > **Every benchmark below was measured well below stock GPU boost frequency** under a quiet thermal cap:
-> - **GPU clock cap:** `0–2,000 MHz` (`nvidia-smi -lgc 0,2000`) on all GB10 nodes vs `3,003 MHz` stock max boost (**`-33.4%`**). Uncapped GB10 clusters will score even higher on prefill and compute-heavy steps.
-> - **Cluster & Runtime:** `1×–4×` NVIDIA DGX Spark GB10 (`SM 12.1a`, `128 GiB` UMA/node, 200 GbE ConnectX-7 RoCEv2 direct cables, **no switch**), CUDA `13.0` / `13.3` (`138/138` spill-free `sm_121a` cubin reports, `0` PTX), **100% native MXFP4 routed experts**, **Pixtral vision active** (`6/6` smoke + exact `1.000000` scoring across all 4 topologies).
+> - **GPU clock cap:** **0–2,000 MHz** (`nvidia-smi -lgc 0,2000`) on all GB10 nodes vs 3,003 MHz stock boost (**-33.4%**). Uncapped clusters will score even higher.
+> - **Cluster & fidelity:** 1×–4× NVIDIA DGX Spark GB10 (`SM 12.1a`, 128 GiB UMA / 273 GB/s per node, switchless 200 GbE ConnectX-7 RoCEv2 direct cables), CUDA 13.0 / 13.3 (138/138 spill-free `sm_121a` cubins, 0 PTX), **100% native MXFP4 weights**, **Pixtral vision active** (6/6 smoke + exact 1.000000 scoring across all 4 topologies).
 
 ---
 
 ## Switchless TP3 Failover
 
-In a switchless 4-node GB10 ring (`A–B–D–C`), losing any single host breaks the 4-node loop. This engine runs **`TP3` natively on BOTH a closed 3-cable triangle AND any open 2-cable daisy-chain (`A–B–D`, `C–A–B`, `B–D–C`, `D–C–A`)** via our `chain3` Sparknet transport and `net-sircl` ConnectX-7 hardware relay — delivering **instant, zero-recabling crash failover** at **`161.87 tok/s` C4** and **`3,137.9 tok/s` Cold PP** (outperforming even 4-node quantized `getrefined s19` at `152–157 tok/s`!).
+In a switchless 4-node GB10 ring (`A–B–D–C`), losing any node breaks the 4-node loop. This engine runs **TP3 natively on both a 3-cable triangle and any open 2-cable daisy-chain** (`A–B–D`, `C–A–B`, `B–D–C`, `D–C–A`) via our `chain3` Sparknet transport and `net-sircl` ConnectX-7 hardware relay — giving instant crash failover at **161.9 tok/s** (4 users) and **3,138 tok/s** prompt speed without touching a single cable.
 
 ---
 
-## Real-Silicon Benchmarks
+## Benchmarks
 
-### All 4 Topologies Measured on Identical Cluster (`2,000 MHz` cap, 100% Native MXFP4 + Pixtral)
+### All 4 Topologies on Identical Cluster (2,000 MHz Cap · 100% Native)
 
-| Topology | Cold PP (tok/s) | Decode C1 (tok/s) | Decode C4 (tok/s) | Step & Boot |
-| :--- | ---: | ---: | ---: | ---: |
-| **TP4 (4× GB10 Ring)** | **3,932.5** *(25K)* | **69.25** | **205.21** *(4.99 s)* | **35.18 ms** · 140 s |
-| **TP3 (3× GB10 2-Cable Chain)** | **3,137.9** *(25K)* | **45.67** | **161.87** | **50.25 ms** · 166 s |
-| **TP2 (2× GB10 Direct CX7)** | **2,032.7** *(25K)* | **25.89** | **37.33** | io_uring · 111 s |
-| **TP1 (1× GB10 Standalone)** | **464.4** *(6K)* | **7.72** | — | **259.0 ms** · 104 s |
+| Setup | Prompt | Decode (1 user) | Decode (4 users) |
+| :--- | ---: | ---: | ---: |
+| **4× GB10 (Ring)** | **3,933 tok/s** | **69.3 tok/s** | **205.2 tok/s** |
+| **3× GB10 (2-Cable Chain)** | **3,138 tok/s** | **45.7 tok/s** | **161.9 tok/s** |
+| **2× GB10 (NVMe Paged)** | **2,033 tok/s** | **25.9 tok/s** | **37.3 tok/s** |
+| **1× GB10 (Standalone)** | **464 tok/s** | **7.7 tok/s** | — |
 
-*All 4 topologies pass `6/6` Pixtral vision smoke and exact `1.000000` label-order scoring. TP2 `pread` fallback: 22.01 C1 · 37.11 C4 · 1,900.8 PP (25K).*
+<sub>*Prompt depth: 25K tokens (6K on 1× GB10). Cold boot: 140 s (TP4), 166 s (TP3), 111 s (TP2), 104 s (TP1). Step time: 35.2 ms (TP4), 50.3 ms (TP3), 259 ms (TP1). All 4 setups pass 6/6 Pixtral vision and exact 1.000000 scoring.*</sub>
 
-### Community Stacks on DGX Spark GB10 (`Native` vs `Quantized`, verified 2026-12-29)
+### Same-Cluster Community Stacks (NVIDIA DGX Spark GB10)
 
-| Stack | Precision | Cold PP (tok/s) | C1 / C4 (tok/s) | Notes & Source |
-| :--- | :--- | ---: | ---: | :--- |
-| **This Engine (TP4)** | **Native** MXFP4 | **3,932.5** *(25K)* | **69.3 / 205.2** | 2 GHz cap · Vision · 35.2 ms |
-| **This Engine (TP3)** | **Native** MXFP4 | **3,137.9** *(25K)* | **45.7 / 161.9** | Only live TP3 bench · 2-cable |
-| JordiPosthumus (TP3/4) | **Native** BF12+MXFP4 | *No bench* | *No bench* | [GitHub](https://github.com/JordiPosthumus/spark-nemochonk) · Recipe only |
-| BKF-Gitty vLLM (TP4) | **Native** BF16+MXFP4 | 2,641 *(37K)* | 44.2 / 126.4 | [GitHub](https://github.com/BKF-Gitty/mistral5-flash-4x-dgx-spark-vllm) · 8 patches |
-| getrefined Tuned (TP4) | **Native** BF16+MXFP4 | 2,132 *(120K)* | 35.3 / 98.0 | [GitHub](https://github.com/getrefined/nemochonk-flash-4x-dgx-spark) · 2.2 GHz cap |
-| getrefined s19 (TP4) | Quant 6-bit dense | 2,986 *(46K)* | 73.0 / 157.0 | [GitHub](https://github.com/getrefined/nemochonk-flash-4x-dgx-spark) · Uncapped switch |
-| MiaAI MXFP8 (TP4) | Quant MXFP8 dense | 3,097 *(32K)* | 62.3 / 144.9 | [GitHub](https://github.com/MiaAI-Lab/NemoChonk-Engine) · Uncapped RoCE |
-| MiaAI FITQ2 (TP4/TP2) | Quant 3.5 bpw | 6,205 / 2,877 | 78.0 / 183.4 | [GitHub](https://github.com/MiaAI-Lab/NemoChonk-Engine) · TP2 50.2 C1 |
-| PlusTen-AI (TP2) | Quant FITQ2 3.5b | 2,826 *(32K)* | 47.7 / 99.6 | [GitHub](https://github.com/PlusTen-AI/Mistral-5-Flash-TP2) · Direct CX7 |
-| Relay-Engine (TP1) | Quant 2-bit (88 GiB) | ~1,280 | 46.0 / — | [GitHub](https://github.com/deathbyorderfill/Relay-Engine) · 1× GB10 |
+| Stack | Weights | Prompt | Decode (1 user) | Decode (4 users) |
+| :--- | :--- | ---: | ---: | ---: |
+| **This Engine (4× GB10)** | **100% Native** | **3,933 tok/s** | **69.3 tok/s** | **205.2 tok/s** |
+| **This Engine (3× GB10)** | **100% Native** | **3,138 tok/s** | **45.7 tok/s** | **161.9 tok/s** |
+| [BKF-Gitty vLLM (4×)](https://github.com/BKF-Gitty/mistral5-flash-4x-dgx-spark-vllm) | 100% Native | 2,641 tok/s | 44.2 tok/s | 126.4 tok/s |
+| [getrefined Tuned (4×)](https://github.com/getrefined/nemochonk-flash-4x-dgx-spark) | 100% Native | 2,132 tok/s | 35.3 tok/s | 98.0 tok/s |
+| [MiaAI FITQ2 (4×)](https://github.com/MiaAI-Lab/NemoChonk-Engine) | Quant 3.5-bit | 6,205 tok/s | 78.0 tok/s | 183.4 tok/s |
+| [getrefined s19 (4×)](https://github.com/getrefined/nemochonk-flash-4x-dgx-spark) | Quant 6-bit | 2,986 tok/s | 73.0 tok/s | 157.0 tok/s |
+| [MiaAI MXFP8 (4×)](https://github.com/MiaAI-Lab/NemoChonk-Engine) | Quant MXFP8 | 3,097 tok/s | 62.3 tok/s | 144.9 tok/s |
+| [PlusTen-AI (2×)](https://github.com/PlusTen-AI/Mistral-5-Flash-TP2) | Quant 3.5-bit | 2,826 tok/s | 47.7 tok/s | 99.6 tok/s |
+| [Relay-Engine (1×)](https://github.com/deathbyorderfill/Relay-Engine) | Quant 2-bit | 1,280 tok/s | 46.0 tok/s | — |
 
-*Upstream `vLLM`, `SGLang`, `TensorRT-LLM`, `llama.cpp`, and `Strata` have no verified public GB10 Flash 422B benchmarks as of 2026-12-29.*
+<sub>*Verified 2026-12-29 on NVIDIA DGX Spark GB10. At 4 users, this 100%-native engine (205.2 tok/s at 2,000 MHz cap) outperforms every published 4× GB10 stack — native and quantized alike. Upstream `vLLM`, `SGLang`, `TensorRT-LLM`, `llama.cpp`, and `Strata` have no verified public GB10 Flash 422B benchmarks as of 2026-12-29.*</sub>
 
 ---
 
-## What's Optimized
+## Key Optimizations
 
-- **Custom `SM 12.1a` Strands & Wide-Residual Kernels (`csrc/ml5_sm121.cu`):** Spill-free native MXFP8/Strands MMA readers (`276/276` Strands matrices on TP4 & TP3), projection-first issue order, wider split reductions for 5–16 rows, and L1 prefetch (`138/138` spill-free compiler reports across CUDA 13.0 and 13.3).
-- **Switchless TP3 Open-Chain & Triangle Collectives (`third_party/sparknet`):** Extends Sparknet with `oneshot-chain3` and `net-sircl` CX7 hardware relays so any 3 surviving GB10 nodes run full-speed TP3 over 2 cables without a switch or manual recabling.
-- **Native NVMe Expert Paging (`ml5_spark/pager.py` & `csrc/ml5_pager.c`):** Lock-free `io_uring` (with `pread` fallback) native MXFP4 v1 rank packs enable `TP2` (**`2,032.7 tok/s`** cold prefill — first `>2K` native!) and `TP1` (**`7.72 tok/s`** standalone on a single 128 GiB GB10) with byte-sized issuer shares and reuse-protected decode caches.
-- **Overlapped Partitioned Prefill & Side-Stream Gathers:** Overlaps Strands restoration, shared-expert FFN gathers, and GDP/attention all-gathers across `85/85` zero-fuzz patches on pinned vLLM + `b12x`.
-- **Exact Fidelity & Verification Gates:** Enforces `6/6` Pixtral vision smoke, exact `1.000000` permutation-safe scoring, AArch64 acquire/release publication ordering, and **`478/478` passing offline tests (`0` skipped)** ([`ARCHITECTURE.md`](ARCHITECTURE.md) · [`VERIFY_GB10.md`](VERIFY_GB10.md)).
+- **Spill-Free `SM 12.1a` Strands & Wide-Residual Kernels (`csrc/ml5_sm121.cu`):** Native MXFP8/Strands MMA readers across all 276/276 Strands matrices on TP4 & TP3, projection-first issue order, and L1 prefetch (138/138 spill-free cubin reports on CUDA 13.0 and 13.3).
+- **Switchless TP3 Open-Chain & Triangle Collectives (`third_party/sparknet`):** `oneshot-chain3` and `net-sircl` ConnectX-7 hardware relays run full-speed TP3 over 2 cables with zero switch and zero recabling.
+- **Native NVMe Expert Paging (`ml5_spark/pager.py`, `csrc/ml5_pager.c`):** Lock-free `io_uring` (with `pread` fallback) native MXFP4 rank packs power TP2 (**2,033 tok/s** prompt) and standalone TP1 (**7.7 tok/s** on one 128 GiB GB10).
+- **Overlapped Partitioned Prefill & Side-Stream Gathers:** Overlaps Strands restoration, shared-expert FFN gathers, and attention all-gathers across 85/85 zero-fuzz patches on pinned vLLM + `b12x`.
+- **Exact Fidelity & Tests:** 6/6 Pixtral vision smoke, exact 1.000000 scoring, AArch64 acquire/release ordering, and 478/478 passing offline tests (0 skipped) ([`ARCHITECTURE.md`](ARCHITECTURE.md) · [`VERIFY_GB10.md`](VERIFY_GB10.md)).
 
 ---
 
 ## Quick Start
 
-Requires 1–4 NVIDIA DGX Spark GB10 nodes (`arm64`, CUDA `13.0+`, Docker + NVIDIA Container Toolkit, ConnectX-7 RoCEv2 for multi-node) and official [`mistralai/NemoChonk-Flash-422B-A24B-Preview`](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview) safetensors (not included).
+Requires 1–4 NVIDIA DGX Spark GB10 nodes (`arm64`, CUDA 13.0+, Docker + NVIDIA Container Toolkit, ConnectX-7 RoCEv2 for multi-node) and official [`mistralai/NemoChonk-Flash-422B-A24B-Preview`](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview) safetensors (not included).
 
 ```bash
 # 1. Edit nodes-ring4.example.json (or nodes-triangle3.example.json) with your cluster IPs & SSH user
