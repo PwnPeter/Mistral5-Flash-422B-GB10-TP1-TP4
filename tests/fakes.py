@@ -48,7 +48,9 @@ def image(which):
 if tool == "ssh":
     log()
     host, command = args[-2:]
-    name = next(n.name for n in home.iterdir() if n.is_dir() and n.name.startswith(host.split("@")[1].removesuffix("-fabric")))
+    target = host.split("@")[1].removesuffix("-fabric")
+    letter = target.split("-")[-1]
+    name = next(n.name for n in home.iterdir() if n.is_dir() and (n.name.startswith(target) or n.name.endswith(f"-{letter}")))
     if json.loads((home / name / "state.json").read_text()).get("off"):
         print(f"ssh: connect to host {host}: No route to host", file=sys.stderr)
         sys.exit(255)

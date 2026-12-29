@@ -5,6 +5,7 @@
 #include <cuda_runtime.h>
 #include <stdint.h>
 #include <stddef.h>
+#include <stdlib.h>
 
 namespace strands {
 struct Args {
@@ -124,15 +125,30 @@ __device__ __forceinline__ void expand(const Record& r, unsigned (&w)[8]) {
   w[7] = last;
 }
 
-__global__ void unpack(Args a) {
-  int tile = blockIdx.x * pack_warps + threadIdx.x / 32, lane = threadIdx.x % 32;
-  if (tile >= a.n * a.k / 1024) return;
+__device__ __forceinline__ void restore_tile(const Args& a, const Record& r, int at) {
   unsigned w[8];
-  const int steps = a.k / (64 * a.splits * a.warps);
-  expand(fetch(a, tile, lane, a.headers[tile], tile % steps, steps), w);
-  int at = index(a, tile, lane);
+  expand(r, w);
   a.values[at] = make_uint4(w[0], w[1], w[2], w[3]);
   a.values[at + a.k / 2] = make_uint4(w[4], w[5], w[6], w[7]);
+}
+
+// Prefill restores the native matrix. A warp reads the interleaved trailer
+// once for both K64 tiles, just as in GEMV. Never pair across a split or
+// warp boundary: the last tile of an odd run has a different column map.
+__global__ void unpack(Args a) {
+  const int pair = blockIdx.x * pack_warps + threadIdx.x / 32, lane = threadIdx.x % 32;
+  const int runs = a.splits * a.warps, steps = a.k / (64 * runs), pairs = (steps + 1) / 2;
+  if (pair >= a.n / 16 * runs * pairs) return;
+  const int run = pair / pairs, step = 2 * (pair - run * pairs);
+  const int tile = run * steps + step;
+  // The run and its even step are already known. Avoid recomputing
+  // tile % steps in index(), including for the last, unpaired tile.
+  const int block = run / runs, chunk = (run - block * runs) * steps + step;
+  const int at = ((block * 16 + lane / 4) * a.k + column(chunk, step, steps, lane % 4)) / 16;
+  Trailer carry;
+  restore_tile(a, fetch(a, tile, lane, a.headers[tile], step, steps, &carry), at);
+  if (step + 1 < steps)
+    restore_tile(a, fetch(a, tile + 1, lane, a.headers[tile + 1], step + 1, steps, &carry), at + 1);
 }
 
 __device__ __forceinline__ unsigned scale_pair(unsigned char scale) {
@@ -226,9 +242,16 @@ __global__ void gemv(Args a) {
   if constexpr (Deep) {
     static_assert(K / (64 * S * W) >= 5);
     second_tile = fetch(a, base + 1, lane, a.headers[base + 1], 1, steps, &carry);
+  }
+  // Wave 16 silicon audit: pre-PDL weight prefetch wins on Deep (all 16) and
+  // multi-warp long-run single-CTA schedules (K in {1792, 2816, 3840, 5632}),
+  // while prefetching short 2-tile runs (K=384/512), W=1 (K=2432/7552), or
+  // split-K (Across) regresses 10-35 us and pushes K=5632 split over 64 regs.
+  constexpr bool prefetch_cta = !Deep && !Across && K > 0 && (S * W >= 4) && (K / (64 * S * W) >= 5);
+  if constexpr (Deep || prefetch_cta) {
     if (!lane) {
       // Only immutable weights may move ahead of the PDL wait.
-      prefetch(a.data + (base + 2) * 224, (steps < 6 ? steps - 2 : 4) * 896);
+      prefetch(a.data + (base + ahead) * 224, (steps - ahead < 4 ? steps - ahead : 4) * 896);
       prefetch(a.scales + base * 16, steps * 32);
       const int from = offset(a.headers[base], 0) & ~3;
       const int end = (a.headers[base + steps - 1].y + 3) & ~3u;
@@ -303,28 +326,38 @@ __global__ void gemv(Args a) {
     }
   }
 
-  __shared__ float part[W ? (Across ? W : S * W) : 8][M * 4][32];
+  if constexpr (Across && W == 1) {
+    // K=2432 and 7552. No other warp contributes to this partial.
+    // The FP32 add preserves the original reduction's signed-zero rule.
 #pragma unroll
-  for (int i = 0; i < M * 4; ++i) part[warp][i][lane] = acc[i / 4][i % 4];
-  __syncthreads();
-  int workers = Across ? warps : warps * splits;
-  for (int i = warp; i < M * 4; i += workers) {
-    float sum = 0;
-    for (int s = 0; s < (Across ? 1 : splits); ++s) {
-      int pos = s * warps;
-      float v = 0;
-      if (M == 1 && (warps & 1) == 0) {
-        for (int j = 0; j < warps / 2; ++j)
-          v += part[pos + j][i][lane] + part[pos + j + warps / 2][i][lane];
-      } else {
-        for (int j = 0; j < warps; ++j) v += part[pos + j][i][lane];
-      }
-      sum += v;
+    for (int i = 0; i < M * 4; ++i) {
+      const int m = i / 4 * 8 + 2 * quad + i % 2, n = block * 16 + row + ((i >> 1) & 1) * 8;
+      if (m < a.rows) a.partials[((blockIdx.x % splits) * a.rows + m) * a.n + n] = 0.0f + acc[i / 4][i % 4];
     }
-    const int m = i / 4 * 8 + 2 * quad + i % 2, n = block * 16 + row + ((i >> 1) & 1) * 8;
-    if (m < a.rows) {
-      if (Across) a.partials[((blockIdx.x % splits) * a.rows + m) * a.n + n] = sum;
-      else a.y[m * a.n + n] = __float2bfloat16_rn(sum);
+  } else {
+    __shared__ float part[W ? (Across ? W : S * W) : 8][M * 4][32];
+#pragma unroll
+    for (int i = 0; i < M * 4; ++i) part[warp][i][lane] = acc[i / 4][i % 4];
+    __syncthreads();
+    int workers = Across ? warps : warps * splits;
+    for (int i = warp; i < M * 4; i += workers) {
+      float sum = 0;
+      for (int s = 0; s < (Across ? 1 : splits); ++s) {
+        int pos = s * warps;
+        float v = 0;
+        if (M == 1 && (warps & 1) == 0) {
+          for (int j = 0; j < warps / 2; ++j)
+            v += part[pos + j][i][lane] + part[pos + j + warps / 2][i][lane];
+        } else {
+          for (int j = 0; j < warps; ++j) v += part[pos + j][i][lane];
+        }
+        sum += v;
+      }
+      const int m = i / 4 * 8 + 2 * quad + i % 2, n = block * 16 + row + ((i >> 1) & 1) * 8;
+      if (m < a.rows) {
+        if (Across) a.partials[((blockIdx.x % splits) * a.rows + m) * a.n + n] = sum;
+        else a.y[m * a.n + n] = __float2bfloat16_rn(sum);
+      }
     }
   }
 }
@@ -347,33 +380,51 @@ auto scheduled(const Args& a) {
   return Kernel{};
 }
 
-__global__ void finish_quad(Args a) {
-  cudaGridDependencySynchronize();
+__device__ __forceinline__ unsigned bf16_pair(float x, float y) {
+  const __nv_bfloat162 pair = __floats2bfloat162_rn(x, y);
+  unsigned bits;
+  static_assert(sizeof(bits) == sizeof(pair));
+  __builtin_memcpy(&bits, &pair, sizeof(bits));
+  return bits;
+}
+
+template <bool Dependent>
+__device__ __forceinline__ void reduce_quad(const Args& a) {
   const int vec = blockIdx.x * 128 + threadIdx.x;
   const int quads = (a.n * a.rows) >> 2;
   if (vec >= quads) return;
   const uint4* src = reinterpret_cast<const uint4*>(a.partials);
-  uint4 raw = dependent_load(src + vec);
+  uint4 raw = Dependent ? dependent_load(src + vec) : src[vec];
   float s0 = __uint_as_float(raw.x), s1 = __uint_as_float(raw.y);
   float s2 = __uint_as_float(raw.z), s3 = __uint_as_float(raw.w);
-  for (int s = 1; s < a.splits; ++s) {
-    const uint4 p = dependent_load(src + s * quads + vec);
+  // The host rejects more than four splits. Expose that bound here so
+  // nvcc emits only the reachable loads, in the original FP32 order.
+#pragma unroll
+  for (int s = 1; s < 4; ++s) {
+    if (s >= a.splits) break;
+    const uint4 p = Dependent ? dependent_load(src + s * quads + vec) : src[s * quads + vec];
     s0 += __uint_as_float(p.x);
     s1 += __uint_as_float(p.y);
     s2 += __uint_as_float(p.z);
     s3 += __uint_as_float(p.w);
   }
-  struct alignas(8) Bf16Quad {
-    __nv_bfloat162 lo, hi;
-  };
-  reinterpret_cast<Bf16Quad*>(a.y)[vec] = {
-      __floats2bfloat162_rn(s0, s1),
-      __floats2bfloat162_rn(s2, s3),
-  };
+  // The result is aligned and n is a multiple of 16. Use a built-in
+  // vector so the two BF16 pairs retire in a single global store.
+  reinterpret_cast<uint2*>(a.y)[vec] = {bf16_pair(s0, s1), bf16_pair(s2, s3)};
+}
+
+__global__ void finish_quad(Args a) {
+  cudaGridDependencySynchronize();
+  reduce_quad<true>(a);
 }
 
 __global__ void finish(Args a) {
-  int i = blockIdx.x * 128 + threadIdx.x;
+  reduce_quad<false>(a);
+}
+
+// Runtime-selectable Wave 13 scalar epilogue for live A/B verification on M > 4.
+__global__ void finish_scalar(Args a) {
+  const int i = blockIdx.x * 128 + threadIdx.x;
   if (i >= a.n * a.rows) return;
   float sum = a.partials[i];
   for (int s = 1; s < a.splits; ++s) sum += a.partials[i + s * a.n * a.rows];
@@ -396,7 +447,11 @@ extern "C" int ml5_strands(void* stream, const strands::Args* args, const unsign
   cfg.blockDim = dim3(32 * pack_warps);
   if (a.rows == -2) return cudaLaunchKernelEx(&cfg, encode, a);
   if (a.rows == -1) return cudaLaunchKernelEx(&cfg, compact, a, raw);
-  if (a.rows == 0) return cudaLaunchKernelEx(&cfg, unpack, a);
+  if (a.rows == 0) {
+    const int runs = a.splits * a.warps, steps = a.k / (64 * runs);
+    cfg.gridDim = dim3((a.n / 16 * runs * ((steps + 1) / 2) + pack_warps - 1) / pack_warps);
+    return cudaLaunchKernelEx(&cfg, unpack, a);
+  }
   bool across = a.partials != nullptr;
   if ((!across && a.warps * a.splits > 8) || (a.deep && across))
     return cudaErrorInvalidValue;
@@ -428,15 +483,19 @@ extern "C" int ml5_strands(void* stream, const strands::Args* args, const unsign
   }
   int result = cudaLaunchKernelEx(&cfg, kernel, a);
   if (result || !across) return result;
-  // Keep the vector PDL epilogue for C1. Wider verification uses the
-  // ordinary stream dependency and full grid of the Wave 12 Astra reader.
+  // Both paths own four consecutive outputs. C1 uses the PDL handoff.
+  // Wider verification waits in the stream without tying up SMs.
+  // ML5_STRANDS_WIDE_FINISH=scalar selects the Wave 13 1-elem/thread epilogue
+  // at capture time (0 ns replay overhead) for fixed-prompt C4 A/B verification.
   cfg.blockDim = dim3(128);
-  if (a.rows <= 4) {
-    cfg.gridDim = dim3((a.n * a.rows / 4 + 127) / 128);
-    return cudaLaunchKernelEx(&cfg, finish_quad, a);
-  }
+  cfg.gridDim = dim3((a.n * a.rows / 4 + 127) / 128);
+  if (a.rows <= 4) return cudaLaunchKernelEx(&cfg, finish_quad, a);
   cfg.attrs = nullptr;
   cfg.numAttrs = 0;
-  cfg.gridDim = dim3((a.n * a.rows + 127) / 128);
+  const char* wide_mode = getenv("ML5_STRANDS_WIDE_FINISH");
+  if (wide_mode && wide_mode[0] == 's') {
+    cfg.gridDim = dim3((a.n * a.rows + 127) / 128);
+    return cudaLaunchKernelEx(&cfg, finish_scalar, a);
+  }
   return cudaLaunchKernelEx(&cfg, finish, a);
 }

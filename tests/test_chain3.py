@@ -21,7 +21,7 @@ from sparknet.transport.base import Geometry
 CHAIN = "oneshot-chain3"
 RANKS = range(3)
 RING = json.loads((SPARKNET.parent.parent / "nodes-ring4.example.json").read_text())
-A, B, C, D = (next(n["name"] for n in RING["nodes"] if n["name"].startswith(f"gb10-{x}-")) for x in "abcd")
+A, B, C, D = (next(n["name"] for n in RING["nodes"] if n["name"].endswith(f"-{x}")) for x in "abcd")
 CHAINS = {"abd": (A, B, D), "cab": (C, A, B), "bdc": (B, D, C), "dca": (D, C, A)}
 
 

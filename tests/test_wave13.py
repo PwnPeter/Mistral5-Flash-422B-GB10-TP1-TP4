@@ -151,7 +151,7 @@ class Traffic(unittest.TestCase):
 
 class PagedDepth(unittest.TestCase):
     def setUp(self):
-        self.enterContext(mock.patch.dict(os.environ, ML5_EXPERT_STORE="/packs"))
+        self.enterContext(mock.patch.dict(os.environ, ML5_EXPERT_STORE="/packs", ML5_PAGER_TP="2", ML5_PAGER_IO="pread"))
         self.enterContext(mock.patch.multiple(depth, MIN_DEPTH=1, LANES=True, EXPLORE=256, TP1_TRIALS=None))
         self.now = 0.
         self.enterContext(mock.patch.object(depth, "perf_counter", lambda: self.now))
@@ -185,3 +185,7 @@ class PagedDepth(unittest.TestCase):
         self.assertIsNone(self.control.explore(range(1, 3), 4))
         self.assertEqual(self.control.timed[4, 1], 3)
         self.assertEqual(self.control.timed[4, 2], 6)
+
+
+if __name__ == "__main__":
+    unittest.main()

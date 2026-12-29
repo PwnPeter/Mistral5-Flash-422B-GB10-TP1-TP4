@@ -1,59 +1,66 @@
-<svg xmlns="http://www.w3.org/2000/svg" version="1.1" width="880" height="404" viewBox="0 0 880 404" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
-  <title>4-User Decode Throughput on NVIDIA DGX Spark GB10</title>
-  <rect x="0.5" y="0.5" width="879" height="403" rx="12" fill="#0d1117" stroke="#30363d"/>
-  <text x="28" y="36" font-size="15.5" font-weight="600" fill="#f0f6fc">4-User Decode Throughput on NVIDIA DGX Spark GB10</text>
-  <text x="28" y="56" font-size="12" fill="#8b949e">Aggregate tok/s on GB10 clusters (our cluster capped at 2,000 MHz)</text>
+<svg xmlns="http://www.w3.org/2000/svg" version="1.1" width="880" height="468" viewBox="0 0 880 468" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title>Single-User Decode Throughput on NVIDIA DGX Spark GB10</title>
+  <rect x="0.5" y="0.5" width="879" height="467" rx="12" fill="#0d1117" stroke="#30363d"/>
+  <text x="28" y="36" font-size="15.5" font-weight="600" fill="#f0f6fc">Single-User Decode on NVIDIA DGX Spark GB10</text>
+  <text x="28" y="56" font-size="12" fill="#8b949e">Same-silicon GB10 (273 GB/s UMA per node) &#183; our cluster capped at 2,000 MHz</text>
   <g font-size="11" font-weight="500" fill="#8b949e">
-    <rect x="520" y="25" width="10" height="10" rx="2" fill="#10b981"/>
-    <text x="536" y="34">This Engine (Native)</text>
-    <rect x="672" y="25" width="10" height="10" rx="2" fill="#586575"/>
-    <text x="688" y="34">Other Native</text>
-    <rect x="783.5" y="25.5" width="9" height="9" rx="1.5" fill="#2b3440" stroke="#484f58"/>
-    <text x="799" y="34">Quantized</text>
+    <rect x="504" y="25" width="10" height="10" rx="2" fill="#10b981"/>
+    <text x="520" y="34">This Engine (Native)</text>
+    <rect x="652" y="25" width="10" height="10" rx="2" fill="#586575"/>
+    <text x="668" y="34">Other Native</text>
+    <rect x="765.5" y="25.5" width="9" height="9" rx="1.5" fill="#2b3440" stroke="#484f58"/>
+    <text x="781" y="34">Quantized</text>
   </g>
   <g fill="none" stroke="#21262d" stroke-width="1" shape-rendering="crispEdges">
-    <path d="M352.5 96V364"/>
-    <path d="M457.1 96V202 M457.1 222V364"/>
-    <path d="M561.6 96V168 M561.6 188V340 M561.6 360V364"/>
-    <path d="M666.2 96V134 M666.2 154V272 M666.2 292V364"/>
-    <path d="M28 239.5H852"/>
+    <path d="M248.5 96V334 M248.5 370V432"/>
+    <path d="M368.5 96V334 M368.5 370V432"/>
+    <path d="M488.5 96V334 M488.5 370V432"/>
+    <path d="M608.5 96V334 M608.5 370V432"/>
+    <path d="M728.5 96V334 M728.5 370V432"/>
+    <path d="M28 341.5H852"/>
   </g>
   <g font-size="10.5" font-weight="600" letter-spacing="0.5" fill="#8b949e">
-    <text x="28" y="88">100% NATIVE WEIGHTS</text>
-    <text x="28" y="260">QUANTIZED (4&#215; GB10 UNCAPPED)</text>
+    <text x="28" y="88">NATIVE MXFP4 EXPERTS (4&#215; &amp; 3&#215; GB10)</text>
+    <text x="28" y="362">QUANTIZED WEIGHTS (4&#215; GB10 UNCAPPED)</text>
   </g>
-  <rect x="248" y="100" width="429.1" height="20" rx="4" fill="#10b981"/>
-  <rect x="248" y="134" width="338.5" height="20" rx="4" fill="#0d9488"/>
-  <rect x="248" y="168" width="264.3" height="20" rx="4" fill="#586575"/>
-  <rect x="248" y="202" width="204.9" height="20" rx="4" fill="#586575"/>
+  <rect x="248" y="100" width="417.0" height="20" rx="4" fill="#10b981"/>
+  <rect x="248" y="134" width="373.8" height="20" rx="4" fill="#586575"/>
+  <rect x="248" y="168" width="345.0" height="20" rx="4" fill="#586575"/>
+  <rect x="248" y="202" width="330.0" height="20" rx="4" fill="#586575"/>
+  <rect x="248" y="236" width="271.8" height="20" rx="4" fill="#0d9488"/>
+  <rect x="248" y="270" width="265.2" height="20" rx="4" fill="#586575"/>
+  <rect x="248" y="304" width="212.4" height="20" rx="4" fill="#586575"/>
   <g fill="#2b3440" stroke="#484f58" stroke-width="1">
-    <rect x="248" y="272" width="383.5" height="20" rx="4"/>
-    <rect x="248" y="306" width="328.3" height="20" rx="4"/>
-    <rect x="248" y="340" width="303.0" height="20" rx="4"/>
+    <rect x="248" y="374" width="468.0" height="20" rx="4"/>
+    <rect x="248" y="408" width="420.0" height="20" rx="4"/>
   </g>
   <g font-size="12.5" font-weight="500" text-anchor="end">
     <text x="232" y="114.5" fill="#f0f6fc">This Engine (4&#215; GB10)</text>
-    <text x="232" y="148.5" fill="#f0f6fc">This Engine (3&#215; GB10, 2-cable)</text>
-    <text x="232" y="182.5" fill="#c9d1d9">BKF-Gitty vLLM (4&#215; GB10)</text>
-    <text x="232" y="216.5" fill="#c9d1d9">getrefined Tuned (4&#215; GB10)</text>
-    <text x="232" y="286.5" fill="#8b949e">MiaAI FITQ2 (3.5-bit)</text>
-    <text x="232" y="320.5" fill="#8b949e">getrefined s19 (6-bit)</text>
-    <text x="232" y="354.5" fill="#8b949e">MiaAI MXFP8</text>
+    <text x="232" y="148.5" fill="#c9d1d9">MiaAI-Lab (4&#215; GB10)</text>
+    <text x="232" y="182.5" fill="#c9d1d9">ericlewis (4&#215; GB10)</text>
+    <text x="232" y="216.5" fill="#c9d1d9">getrefined s8 (4&#215; GB10)</text>
+    <text x="232" y="250.5" fill="#f0f6fc">This Engine (3&#215; GB10)</text>
+    <text x="232" y="284.5" fill="#c9d1d9">BKF-Gitty vLLM (4&#215; GB10)</text>
+    <text x="232" y="318.5" fill="#c9d1d9">JordiPosthumus (3&#215; GB10)</text>
+    <text x="232" y="388.5" fill="#8b949e">MiaAI-Lab FITQ2 (3.5-bit)</text>
+    <text x="232" y="422.5" fill="#8b949e">getrefined s20 (6-bit)</text>
   </g>
-  <g font-size="12" font-weight="500">
-    <text x="687.1" y="114.5"><tspan font-weight="600" fill="#f0f6fc">205.2 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#3fb950">2 GHz cap</tspan></text>
-    <text x="596.5" y="148.5"><tspan font-weight="600" fill="#f0f6fc">161.9 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#3fb950">failover</tspan></text>
-    <text x="522.3" y="182.5" fill="#c9d1d9">126.4 tok/s</text>
-    <text x="462.9" y="216.5" fill="#c9d1d9">98.0 tok/s</text>
-    <text x="641.5" y="286.5" fill="#8b949e">183.4 tok/s</text>
-    <text x="586.3" y="320.5" fill="#8b949e">157.0 tok/s</text>
-    <text x="561" y="354.5" fill="#8b949e">144.9 tok/s</text>
+  <g font-size="12" font-weight="500" paint-order="stroke" stroke="#0d1117" stroke-width="6" stroke-linejoin="round">
+    <text x="675" y="114.5"><tspan font-weight="600" fill="#f0f6fc">69.5 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#3fb950">2 GHz cap</tspan></text>
+    <text x="632" y="148.5" fill="#c9d1d9">62.3 tok/s</text>
+    <text x="603" y="182.5" fill="#c9d1d9">57.5 tok/s</text>
+    <text x="588" y="216.5" fill="#c9d1d9">55.0 tok/s</text>
+    <text x="530" y="250.5"><tspan font-weight="600" fill="#f0f6fc">45.3 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#3fb950">2-cable / tri</tspan></text>
+    <text x="523" y="284.5" fill="#c9d1d9">44.2 tok/s</text>
+    <text x="470" y="318.5" fill="#c9d1d9">35.4 tok/s</text>
+    <text x="726" y="388.5" fill="#8b949e">78.0 tok/s</text>
+    <text x="678" y="422.5" fill="#8b949e">70.0 tok/s</text>
   </g>
   <g font-size="11" fill="#6e7681" text-anchor="middle">
-    <text x="248" y="380">0</text>
-    <text x="352.5" y="380">50</text>
-    <text x="457.1" y="380">100</text>
-    <text x="561.6" y="380">150</text>
-    <text x="666.2" y="380">200</text>
+    <text x="248" y="450">0</text>
+    <text x="368" y="450">20</text>
+    <text x="488" y="450">40</text>
+    <text x="608" y="450">60</text>
+    <text x="728" y="450">80</text>
   </g>
 </svg>

@@ -42,3 +42,17 @@ awk '/\.entry .*(4gemv|11finish_quad)/{inside=1; waits=loads=0}
      inside && /^}/{inside=0; variants++; if (!waits || !loads) missing++}
      END{print "SM121a Strands",variants,"PDL readers,",early+0,"early loads,",missing+0,"missing handoffs"
          exit !(variants && !early && !missing && !inside)}' "$work/strands.ptx"
+
+# Above four rows the stream orders the split writer and finish. Keep
+# four-wide FP32 loads here without a second programmatic launch wait.
+awk '/\.entry .*6finishE/{inside=1; variants++}
+     inside && /ld\.global(\.nc)?\.v4\.[fbu]32/{vectors++}
+     inside && /griddepcontrol\.wait/{waits++}
+     inside && /^}/{inside=0}
+     END{print "SM121a wide finish",vectors+0,"vector loads,",waits+0,"PDL waits"
+         exit !(variants==1 && vectors && !waits && !inside)}' "$work/strands.ptx"
+awk '/\.entry .*(6finishE|11finish_quad)/{inside=1; stores=0; variants++}
+     inside && /st\.global/{stores++; if (!/st\.global\.(v2\.[bu]32|[bu]64)/) bad++}
+     inside && /^}/{inside=0; if (stores != 1) bad++}
+     END{print "SM121a split epilogues",variants,"invalid store sequences",bad+0
+         exit !(variants==2 && !bad && !inside)}' "$work/strands.ptx"

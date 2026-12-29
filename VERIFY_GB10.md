@@ -1,8 +1,8 @@
-# Verify Wave 11 on GB10
+# Verify Wave 15 on GB10
 
 Use an idle, authorized GB10 allocation. The following cluster procedures use cluster coordinator and its Docker backend. On a server restricted to rootless Podman, use the local owner’s isolation and digest rules instead. Never run the model directly on the host.
 
-Read the [Wave 11 report](docs/waves/WAVE_11_FINAL_SUMMARY.md) for current targets. Earlier targets below remain regression controls. Preserve the existing resident controls below. For an isolated build and container name, set `ML5_TEST_NAME=ml5-spark-custom` consistently for the builder and every launcher invocation. The compatibility default is `ml5-spark`. When overriding the name, use that same repository in all image checks below.
+The [Wave 11 report](docs/waves/WAVE_11_FINAL_SUMMARY.md) and earlier targets below provide historical controls. For an isolated build and container name, set `ML5_TEST_NAME=ml5-spark-custom` consistently for the builder and every launcher invocation. The compatibility default is `ml5-spark`. When overriding the name, use that same repository in all image checks below.
 
 ## Build and identity
 
@@ -119,7 +119,7 @@ Run the remaining clients on rank zero after health passes. Adjust `URL` to the 
 
 ```sh
 export URL=http://198.18.180.1:8010
-export OUT="$PWD/.work.nosync/gb10-$(date +%Y%m%d-%H%M%S)"
+export OUT="$PWD/.work.nosync/spark-$(date +%Y%m%d-%H%M%S)"
 umask 077
 mkdir -p "$OUT"
 curl --fail --noproxy '*' "$URL/health"
@@ -228,7 +228,7 @@ Apply a change to all ranks at the next launch. Keep the checkpoint, prompts, sa
 
 ## Acceptance targets
 
-All W10 entries are **[E] qualification targets** for `ml5-spark:latest` with the reusable `ml5-spark-cache:/cache` volume. The engine has only been checked offline on macOS. W9 observations **[M]** come from `benchmark-logs/WAVE_9_LEADERBOARD.md`. Time includes weight conversion, calibration, warmup and graph capture.
+All W10 entries are **[E] qualification targets** for `ml5-spark:latest` with the reusable `ml5-spark-cache:/cache` volume. The engine has only been checked offline on macOS. W9 observations **[M]** come from historical cluster baselines. Time includes weight conversion, calibration, warmup and graph capture.
 
 | Metric | TP4 ring [E] | TP3 chain [E] |
 |---|---:|---:|

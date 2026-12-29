@@ -18,7 +18,7 @@ VLLM_ML5_TP1_TRIALS=0       stay at one on TP1. With 1, trial two and conditiona
 VLLM_ML5_DEPTH_EXPLORE=256   every so many steps, run each depth for a few steps in a row (0, the default, never).
 
 Paged ranks sample only missing or stale prices, on separate clocks by concurrency.
-Resident ranks keep their two-draft floor and learn from accepted work, with forced trials opt-in.
+Resident ranks keep their two-draft floor. Only a single stream can calibrate the third draft at startup.
 Standalone promotion requires a completed pair of timing windows and a 3% yield/time advantage.
 """
 
@@ -94,6 +94,13 @@ class DepthController(_Acceptance):
         self.long_seconds: dict[tuple[int, int], float] = {}
         self.samples: dict[tuple[int, int], int] = {}
         self.paged = bool(os.environ.get("ML5_EXPERT_STORE")) or TP1_TRIALS is not None
+        # TP3 can use the TP2 graph profile. Never infer a pair from a
+        # token limit, the presence of a pack, or the absence of TP1 trials.
+        self.pair = self.paged and TP1_TRIALS is None and os.environ.get("ML5_PAGER_TP") == "2"
+        self.rings = self.pair and os.environ.get("ML5_PAGER_IO") == "uring"
+        self._peer_ref: dict[int, float] = {}
+        self._refresh: set[int] = set()
+        self._resident_tries = 0
         self.timed: dict[tuple[int, int], int] = {}
         self.recent: dict[tuple[int, int], deque[float]] = {}
         self.clocks: dict[int, int] = {}
@@ -130,10 +137,11 @@ class DepthController(_Acceptance):
             n = len(tokens)
             self.clocks[n] = self.clocks.get(n, 0) + 1
         if this and (long_context, this) == kind and now > before:
-            if prices is self.seconds:
+            uniform = prices is self.seconds
+            if uniform:
                 self.samples[this] = self.samples.get(this, 0) + 1
                 self.timed[this] = self.clocks[n]
-            if self.paged and prices is self.seconds:
+            if self.paged and uniform:
                 # The first I/O stall must not set the price for 32 steps.
                 # Retain short, same-shape windows, including real NVMe waits.
                 samples = self.recent.setdefault(this, deque(maxlen=9))
@@ -147,9 +155,28 @@ class DepthController(_Acceptance):
                         or (len(samples) == 3 and _disagree(samples))):
                     prices[this] = median(samples)
                     prices = None
+                elif self.pair and not self.rings and this[1] in (1, 2) and len(samples) == samples.maxlen:
+                    # The thread reader keeps W13 smoothing through short
+                    # stalls. Seven of nine on the same side of the price
+                    # justify repricing and a fresh comparison of the loser.
+                    base = prices[this]
+                    if (sum(t > 1.125 * base for t in samples) >= 7
+                            or sum(t < .875 * base for t in samples) >= 7):
+                        prices[this] = median(samples)
+                        prices = None
+                        self._refresh.update((1, 2))
+                    else:
+                        self._refresh.discard(this[1])
             if prices is not None:
                 usual = prices.setdefault(this, now - before)
                 prices[this] += (min(now - before, 2 * usual) - usual) / _MEMORY
+            if self.rings and uniform and n == 4 and this[1] in (1, 2) and len(self.recent[this]) <= _BURST:
+                # Save the two published prices after smoothing. Later
+                # drift of the active graph can invalidate its sibling.
+                k = this[1]
+                if (4, 3 - k) in self.seconds:
+                    self._peer_ref[k] = self.seconds[4, 3 - k]
+                    self._peer_ref[3 - k] = self.seconds[this]
         self._last = now, (long_context, this)
 
     def relative_time(self, depth: int, requests: int, *, long_context: bool = False) -> float:
@@ -161,6 +188,8 @@ class DepthController(_Acceptance):
                 and min(self.samples.get((requests, k), 0) for k in (depth, 2)) >= _BURST - 1):
             # Allow true measured ratios on all paged concurrencies (including C4 where k=2
             # shares experts across requests and adds <10% latency), bounded against clock noise.
+            if self.rings and requests == 4 and depth == 1:
+                return min(max(this / two, 0.65), 1.5)
             return min(max(this / two, 0.35), 3.0)
         if LANES and depth == 1 and requests in (3, 4):
             assumed = -0.18  # one draft avoids the incremental pass as well as a target row per user
@@ -197,9 +226,18 @@ class DepthController(_Acceptance):
         for k in depths:
             key = requests, k
             samples = self.samples.get(key, 0)
-            fresh = samples >= _BURST - 1 and clock - self.timed[key] < EXPLORE
-            if fresh or clock - self.attempted.get(key, -EXPLORE) < EXPLORE:
+            period = EXPLORE
+            if self.pair and requests == 4 and k in (1, 2):
+                if k in self._refresh:
+                    period = min(period, 32)
+                ref = self._peer_ref.get(k)
+                if ref and abs(self.seconds[4, 3 - k] - ref) >= 0.20 * ref:
+                    period = min(period, 24)
+            fresh = samples >= _BURST - 1 and clock - self.timed[key] < period
+            if fresh or clock - self.attempted.get(key, -EXPLORE) < period:
                 continue
+            if self.pair and requests == 4:
+                self._refresh.discard(k)
             self.attempted[key] = clock
             self.bursts[requests] = clock, k, samples + _BURST - 1
             # Reprice after a long absence without dragging the old median
@@ -207,6 +245,18 @@ class DepthController(_Acceptance):
             self.recent.pop(key, None)
             return k
         return None
+
+    def _resident_probe(self, depths: range, n: int) -> int | None:
+        """Time the missing C1 price once. Stop even if async retirements never line up."""
+        if n != 1 or self.paged or MIN_DEPTH != 2 or EXPLORE or 3 not in depths:
+            return None
+        if (self.samples.get((1, 2), 0) < _BURST - 1
+                or self.samples.get((1, 3), 0) >= _BURST - 1
+                or ((1, 3) in self.seconds and not self.samples.get((1, 3)))
+                or self._resident_tries >= 2 * _BURST):
+            return None
+        self._resident_tries += 1
+        return 3
 
     def _standalone(self, limit: int, requests: int) -> int:
         if TP1_TRIALS == "0" or limit < 2:
@@ -232,9 +282,12 @@ class DepthController(_Acceptance):
         """The depth of most tokens per second, up to what the schedule gives this batch."""
         if TP1_TRIALS is not None:
             return self._standalone(limit, requests)
-        if (exploring := self.explore(choices(limit), requests)) is not None:
+        depths = choices(limit)
+        if (exploring := self.explore(depths, requests)) is not None:
             return exploring
-        return max(choices(limit), key=lambda k: self.tokens_per_step(k) / self.relative_time(k, requests))
+        if requests == 1 and (probe := self._resident_probe(depths, requests)) is not None:
+            return probe
+        return max(depths, key=lambda k: self.tokens_per_step(k) / self.relative_time(k, requests))
 
     def plan(self, limit: int, scheduled: dict[str, int], remaining: dict[str, int] | None = None) -> int:
         """Plan the next proposals from completed observations, without inspecting any proposal."""
@@ -266,11 +319,26 @@ class DepthController(_Acceptance):
             return max(depths, key=value)
         if (exploring := self.explore(depths, n)) is not None:
             return exploring
+        if n == 1 and (probe := self._resident_probe(depths, n)) is not None:
+            return probe
         yields = {k: sum(lane.tokens_per_step(k) for lane in self.lanes.values()) for k in depths}
         best = max(depths, key=lambda k: yields[k] / self.relative_time(k, n))
         # A mixed batch uses token-keyed graphs. Require a timed uniform baseline first.
         full = self.seconds.get((n, best))
         floor = depths.start
+        # On the TP2 thread reader, two strong lanes may pay for ten
+        # rows even when twelve lose to eight. Require both uniform prices.
+        if (self.pair and not self.rings and PACKED and n == 4 and best == floor == 1
+                and limit == 2 and full and (4, 2) in self.seconds):
+            lost = {key: lane.tokens_per_step(2) - lane.tokens_per_step(1) for key, lane in self.lanes.items()}
+            weak = {key for key, gain in lost.items() if gain < self.cost}
+            if 2 <= len(weak) < n:
+                ratio = self.relative_time(1, n)
+                estimated = self.seconds[4, 2] * (1 - 0.5 * (1 - ratio) * len(weak) / n)
+                price = self.packed_seconds.get((4, 2, len(weak)), estimated)
+                if (yields[2] - sum(lost[key] for key in weak)) * full > yields[1] * price:
+                    self.trim = weak
+                    return 2
         if PACKED and n >= 3 and full and best > floor:
             lost = {key: lane.tokens_per_step(best) - lane.tokens_per_step(floor) for key, lane in self.lanes.items()}
             # With a two-draft floor only 14/16 or 10/12 avoids padding without sacrificing a third lane.

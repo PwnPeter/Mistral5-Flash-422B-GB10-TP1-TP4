@@ -16,4 +16,4 @@ ml5_snapshot = "ml5_spark.snapshot:register"
 packages = ["ml5_spark", "astra_stream"]
 
 [tool.setuptools.package-data]
-ml5_spark = ["libml5_sm121.so", "libml5_strands.so", "libml5_pager.so"]
+ml5_spark = ["libml5_sm121.so", "libml5_strands.so", "libml5_pager.so", "libml5_pager_tp2.so"]

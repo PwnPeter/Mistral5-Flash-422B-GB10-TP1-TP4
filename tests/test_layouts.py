@@ -342,7 +342,7 @@ class LocalTest(Case):
                         with self.on_node(NAMES[letter]):
                             out, why = self.launch("start", "--local", *line)
                             self.assertEqual(why, "", out)
-                            self.assertIn(f"rank {rank} of {len(letters)} has started; the API will be at http://{letters[names[0].split('-')[1]]}:8000/v1", out)
+                            self.assertIn(f"rank {rank} of {len(letters)} has started; the API will be at http://{letters[names[0].split('-')[-1]]}:8000/v1", out)
                 self.assertEqual(self.starts(), from_the_head)
                 self.assertEqual(len(self.cluster.log("ssh")), logged)
                 self.assertEqual(option(self.starts()[names[0]][0], "--port"), "8000")

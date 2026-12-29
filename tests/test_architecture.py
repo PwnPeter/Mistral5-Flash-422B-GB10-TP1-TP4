@@ -579,7 +579,7 @@ class DiskTest(unittest.TestCase):
         self.assertIn(f"all packs, {all_packs} GiB, and the snapshots for four Sparks or for three", table["spark-node-a"][2])
         self.assertTrue(all_packs + max(sizes) < room < all_packs + sizes[0] + sizes[1])
 
-    def test_layers_on_gb10_c_worker(self):
+    def test_layers_on_spark_node_c(self):
         layout = test_image.LayoutTest
         layout.setUpClass()
         sizes = {part: layout.layers[part] or 32 * 2**20 for part in test_image.PARTS}

@@ -57,7 +57,7 @@ _NAME_FROM_IMG = _IMG_ENV.rsplit("/", 1)[-1].partition("@")[0].partition(":")[0]
 NAME = os.environ.get("ML5_TEST_NAME") or _NAME_FROM_IMG or "ml5-spark"
 if not re.fullmatch(r"ml5-[a-z0-9][a-z0-9-]*", NAME):
     raise ValueError("ML5_TEST_NAME/IMAGE must be a local ml5- name")
-CACHE = "ml5-spark-cache"  # Reuse source-keyed kernels from both Opus runs on each host.
+CACHE = "ml5-spark-cache"  # Reuse source-keyed kernels across runs on each host.
 IMAGE = _IMG_ENV or f"{NAME}:latest"
 SLICE = "llmcluster.slice"  # its nftables rule keeps the containers off the Internet
 GID_INDEX = 3  # where production DeepSeek expects the RoCE v2 GID of every port
@@ -226,7 +226,10 @@ def load_nodes(chosen=RING, path=NODES):
     document = json.loads(Path(path).read_text())
     if problems := ring_problems(document["nodes"]):
         sys.exit("\n".join(problems))
-    every = {key: node for node in document["nodes"] for key in (node["name"], node["name"].split("-")[1])}
+    def _alias(name: str) -> str:
+        parts = name.split("-")
+        return next((p for p in parts[1:] if len(p) == 1), parts[1] if len(parts) > 1 else name)
+    every = {key: node for node in document["nodes"] for key in (node["name"], _alias(node["name"]))}
     if missing := [key for key in chosen if key not in every]:
         sys.exit(f"{path} has no node {', '.join(missing)}")
     names = [every[key]["name"] for key in chosen]
@@ -633,6 +636,10 @@ def rank_command(nodes, node, args):
             volumes.append(f"{args.model_dir}/{SNAPSHOTS}:/model/{SNAPSHOTS}")
     allowance = int(environment.get("ML5_STRANDS_MIB", 0))
     environment |= dict(args.env)
+    if "ML5_EXPERT_STORE" in environment:
+        # A paged triangle uses the same graph sizes as a pair. Send the
+        # physical TP degree to both the scheduler and the host reader.
+        environment["ML5_PAGER_TP"] = str(tp)
     if "ML5_STRANDS_MIB" in environment:
         # A manual A/B cap can only reduce the preflight allowance.
         environment["ML5_STRANDS_MIB"] = str(max(0, min(allowance, int(environment["ML5_STRANDS_MIB"]))))

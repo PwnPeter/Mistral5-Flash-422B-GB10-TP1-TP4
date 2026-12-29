@@ -100,7 +100,10 @@ CONDITIONAL = os.environ.get("ML5_PAGER_CONDITIONAL", "1") == "1"
 
 @cache
 def library() -> ctypes.CDLL:
-    lib = ctypes.CDLL(os.environ.get("ML5_PAGER_LIB") or str(Path(__file__).with_name("libml5_pager.so")), use_errno=True)
+    # One TP degree per worker. Only the two-rank reader has a different
+    # host eviction policy. Both use the same device code and mailbox ABI.
+    name = "libml5_pager_tp2.so" if os.environ.get("ML5_PAGER_TP") == "2" else "libml5_pager.so"
+    lib = ctypes.CDLL(os.environ.get("ML5_PAGER_LIB") or str(Path(__file__).with_name(name)), use_errno=True)
     pointer, integer, u64 = ctypes.c_void_p, ctypes.c_int, ctypes.c_uint64
     for name, result, arguments in (
         ("ml5_open", pointer, [ctypes.c_char_p, integer, integer, pointer, pointer, u64, integer, integer, integer]),
@@ -298,13 +301,20 @@ class Batches:
                     future.result()
 
 
+def _pack_tp(manifest) -> int:
+    degree = manifest.get("tp", 1)
+    if int(os.environ.get("ML5_PAGER_TP", degree)) != degree:
+        raise ValueError("the pager TP degree must match the validated expert pack")
+    return degree
+
+
 class Pager:
     """One per process. Decode replays post directly. Eager prompts plan on a single worker."""
 
     def __init__(self, path: Path, budget: float, staging: float, device: torch.device, tp=None, parts: int = 1, *, manifest=None):
         if manifest is None:
             manifest = json.loads(path.with_suffix(".json").read_text())
-        self.parts, self.tp = parts, manifest.get("tp", 1)
+        self.parts, self.tp = parts, _pack_tp(manifest)
         self.reclaimed = False
         self.entries = {entry["layer"]: entry for entry in manifest["layers"]}
         self.layers: list[Layer] = []
@@ -326,6 +336,18 @@ class Pager:
         self.missed = self.state[12:13].view(torch.bool).reshape(())  # low byte of Ml5State::missed
         self.eager_missed = torch.empty((), dtype=torch.bool, device="cpu", pin_memory=device.type == "cuda")
         self.resident, self.arrived = (torch.empty(_FILLS, dtype=torch.int32, device=device) for _ in range(2))
+        pin = device.type == "cuda"
+        self._one = torch.ones(1, dtype=torch.int64, device=device)
+        self._counts_pool = [
+            [torch.empty(store.EXPERTS + 1, dtype=torch.int64, device="cpu", pin_memory=pin), None]
+            for _ in range(4)
+        ]
+        self._table_pool = []
+        for _ in range(8):
+            host = torch.empty(store.EXPERTS + 1, dtype=torch.int32, device="cpu", pin_memory=pin)
+            view = (ctypes.c_int32 * (store.EXPERTS + 1)).from_address(host.data_ptr())
+            gpu = torch.empty(store.EXPERTS + 1, dtype=torch.int32, device=device)
+            self._table_pool.append([host, view, gpu, None])
         self.staging, self.gpu_staging, self.registered = _staging(self.buffers * self.stride, device)
         self.host = library().ml5_open(
             os.fsencode(path), len(self.entries), self.slots, self.mailbox.data_ptr(), self.staging.data_ptr(), self.stride,
@@ -543,32 +565,53 @@ class Layer:
             return  # the fixed partition reads its own groups
         if self.prompt is not None:
             raise RuntimeError("unconsumed expert prefetch")
+        # Async fixed-size scatter-add (never torch.bincount, whose CUDA max().item() forces a stream sync).
         uses = torch.zeros(store.EXPERTS + 1, dtype=torch.int64, device=ids.device)
-        uses.index_add_(0, ids.flatten() + 1, torch.ones_like(ids, dtype=torch.int64).flatten())
-        host = torch.empty_like(uses, device="cpu", pin_memory=ids.is_cuda).copy_(uses, non_blocking=True)
+        flat = ids.flatten() + 1
+        uses.index_add_(0, flat, self.pager._one.expand(flat.numel()))
+        done = None
+        host = None
+        for entry in self.pager._counts_pool:
+            if entry[1] is None or entry[1].is_set():
+                done = threading.Event()
+                entry[1] = done
+                host = entry[0]
+                break
+        if host is None:
+            host = torch.empty_like(uses, device="cpu", pin_memory=ids.is_cuda)
+        host.copy_(uses, non_blocking=True)
         copied = current_stream().record_event()
-        self.prompt = self.pager.planner.submit(self._plan, len(ids), host, copied)
+        try:
+            self.prompt = self.pager.planner.submit(self._plan, len(ids), host, copied, done)
+        except Exception:
+            if done is not None:
+                done.set()
+            raise
 
-    def _plan(self, tokens: int, counts: torch.Tensor, copied: Event):
-        copied.synchronize()
-        pager, host = self.pager, self.pager.host
-        library().ml5_drain(host)
-        uses = counts[1:].data_ptr()
-        absent, experts, slots, evicted = (_integers() for _ in range(4))
-        wanted = absent[:library().ml5_missing(host, self.index, uses, absent)]
-        reuse, left = [], set(wanted)
-        for wave in pager.waves:
-            here = {e: slot for e, slot in wave.holds(self.index).items() if e in left}
-            if here:
-                reuse.append((wave, here))
-                left.difference_update(here)
-        # Missing IDs and the two reusable waves fully determine the I/O.
-        # Submit the first lanes before ranking promotions. Only the later
-        # scatter needs the destination slots, and it waits for resident_done.
-        batches = Batches(pager, self.index, sorted(left))
-        n = library().ml5_plan(host, self.index, tokens, uses, experts, slots if pager.parts == 1 else None, evicted)
-        moves = {experts[i]: (slots[i], evicted[i]) for i in range(n)}
-        return moves, reuse, batches
+    def _plan(self, tokens: int, counts: torch.Tensor, copied: Event, done: threading.Event | None = None):
+        try:
+            copied.synchronize()
+            pager, host = self.pager, self.pager.host
+            library().ml5_drain(host)
+            uses = counts[1:].data_ptr()
+            absent, experts, slots, evicted = (_integers() for _ in range(4))
+            wanted = absent[:library().ml5_missing(host, self.index, uses, absent)]
+            reuse, left = [], set(wanted)
+            for wave in pager.waves:
+                here = {e: slot for e, slot in wave.holds(self.index).items() if e in left}
+                if here:
+                    reuse.append((wave, here))
+                    left.difference_update(here)
+            # Missing IDs and the two reusable waves fully determine the I/O.
+            # Submit the first lanes before ranking promotions. Only the later
+            # scatter needs the destination slots, and it waits for resident_done.
+            batches = Batches(pager, self.index, sorted(left))
+            n = library().ml5_plan(host, self.index, tokens, uses, experts, slots if pager.parts == 1 else None, evicted)
+            moves = {experts[i]: (slots[i], evicted[i]) for i in range(n)}
+            return moves, reuse, batches
+        finally:
+            if done is not None:
+                done.set()
 
     def _prefill(self, run, ids: torch.Tensor, output: torch.Tensor) -> None:
         if self.prompt is None:  # no shortcut (drafter), or explicit microbatching
@@ -581,9 +624,10 @@ class Layer:
         moves, reuse, batches = prompt.result()
         if not reuse and not batches.pending:
             return
-        total = output.to(torch.promote_types(output.dtype, torch.float32), copy=True)
+        # Promotions only overwrite expert slots, so they can overlap widening output to FP32.
         resident_done = current_stream().record_event()
-        for wave, here in reuse:
+        total = output.to(torch.promote_types(output.dtype, torch.float32), copy=True)
+        for i, (wave, here) in enumerate(reuse):
             # Even promotions can come straight from a retained wave. No re-read.
             moving = [(src, e, *moves[e]) for e, src in here.items() if e in moves]
             if moving:
@@ -592,7 +636,9 @@ class Layer:
                     dst = self._tensor([m[2] for m in chunk], torch.long)
                     self._copy_rows(wave.prepared[self.shape], self.prepared, src, dst)
                 self._place([m[1] for m in moving], [m[2] for m in moving], [m[3] for m in moving])
-            total += self._run_wave(run, wave, here, ids, output)
+            part = self._run_wave(run, wave, here, ids, output)
+            last = i + 1 == len(reuse) and not batches.pending
+            torch.add(total, part, out=output if last else total)
         for lane, group in batches:
             wave = pager.waves.pop(0)
             pager.waves.append(wave)
@@ -608,8 +654,9 @@ class Layer:
             current_stream().wait_event(copied)
             if moving:
                 self._place([m[1] for m in moving], [m[2] for m in moving], [m[3] for m in moving])
-            total += self._run_wave(run, wave, wave.experts, ids, output)
-        output.copy_(total)
+            part = self._run_wave(run, wave, wave.experts, ids, output)
+            # Write the final promoted sum directly into output, skipping a full FP32 round-trip.
+            torch.add(total, part, out=total if batches.pending else output)
 
     @staticmethod
     def _copy_rows(source, target, src, dst):
@@ -650,11 +697,30 @@ class Layer:
 
     def _run_wave(self, run, wave: Wave, experts: dict[int, int], ids: torch.Tensor, output: torch.Tensor) -> torch.Tensor:
         """The output of the experts in a wave's slots."""
-        table = [-1] * (store.EXPERTS + 1)
-        for expert, slot in experts.items():
-            table[expert] = slot
-        run(wave.prepared[self.shape], self._tensor(table, torch.int32)[ids], output)
-        wave.free = current_stream().record_event()
+        slot_table = None
+        used_entry = None
+        for entry in self.pager._table_pool:
+            if entry[3] is None or entry[3].query():
+                host, view, gpu, _ = entry
+                host.fill_(-1)
+                for expert, slot in experts.items():
+                    view[expert] = slot
+                gpu.copy_(host, non_blocking=True)
+                slot_table = gpu
+                used_entry = entry
+                break
+        if slot_table is None:
+            table = [-1] * (store.EXPERTS + 1)
+            for expert, slot in experts.items():
+                table[expert] = slot
+            slot_table = self._tensor(table, torch.int32)
+        try:
+            run(wave.prepared[self.shape], slot_table[ids], output)
+        finally:
+            done = current_stream().record_event()
+            if used_entry is not None:
+                used_entry[3] = done
+            wave.free = done
         return output
 
 
@@ -712,6 +778,9 @@ def prepare_long_prefill() -> None:
 
 def _layout_id(manifest, staging: float) -> int:
     """Rank and available GiB may differ. The profile shape and wave partition must agree."""
+    # Reject a bad launcher setting inside the all-rank error vote, before
+    # any healthy peer enters the separate slot/profile collectives.
+    _pack_tp(manifest)
     mode = os.environ.get("ML5_PAGER_IO") or "auto"
     if mode not in ("auto", "pread", "uring"):
         raise ValueError(f"unknown ML5_PAGER_IO mode {mode!r}")

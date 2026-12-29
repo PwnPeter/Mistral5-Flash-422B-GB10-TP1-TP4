@@ -1,6 +1,6 @@
 # Mistral 5 Flash 422B on one to four DGX Sparks
 
-**Wave 13** builds on Gemini Wave 12 (`7ce842f`). The [Wave 13 architecture](docs/waves/WAVE_13_ARCHITECTURE.md) describes resident scheduling, Strands admission and native expert paging. The [qualification report](docs/waves/WAVE_13_FINAL_SUMMARY.md) lists the offline results and outstanding GB10 measurements. The standard engine retains Pixtral and the native MXFP4 routed experts in all four layouts.
+**Wave 15** builds on [Astra Wave 13](docs/waves/WAVE_13_ARCHITECTURE.md) (`9f119d2`). The [Wave 15 architecture](docs/waves/WAVE_15_ARCHITECTURE.md) describes Strands, single-request calibration and the TP2 reader. The [qualification report](docs/waves/WAVE_15_FINAL_SUMMARY.md) separates offline evidence from outstanding GB10 measurements. The standard engine retains Pixtral and the native MXFP4 routed experts in all four layouts.
 
 The sections below retain historical resident targets. The patch inventory includes Wave 13. The fixed memory table uses the [Wave 3 plan](docs/waves/WAVE_3_ARCHITECTURE.md) before optional Strands allocations. Earlier Track F designs and results are archived for [Wave 1](docs/waves/WAVE_1_ARCHITECTURE.md), [its tests](docs/waves/WAVE_1_FINAL_SUMMARY.md), [Wave 2](docs/waves/WAVE_2_ARCHITECTURE.md) and [its tests](docs/waves/WAVE_2_FINAL_SUMMARY.md).
 
@@ -425,7 +425,7 @@ The staged transfer estimate is 14.1 GiB at the peak and 13.5 GiB in the end on 
 
 ### Live baselines [M]
 
-Source is `benchmark-logs/WAVE_9_LEADERBOARD.md`, including its W8 comparison. Each pair is TP4 / TP3. W9 Astra used the BF16 trunk and W9 Opus installed 236 of 276 Strands matrices. The comparison changes more than one variable.
+Source is historical cluster baselines, including its W8 comparison. Each pair is TP4 / TP3. W9 Astra used the BF16 trunk and W9 Opus installed 236 of 276 Strands matrices. The comparison changes more than one variable.
 
 | Metric [M] | Astra W9 `199dcbf` | Opus W9 `7d1c43e` |
 |---|---:|---:|
@@ -447,7 +447,7 @@ Source is `benchmark-logs/WAVE_9_LEADERBOARD.md`, including its W8 comparison. E
 
 ### Acceptance targets
 
-All W10 entries are **[E] qualification targets** for `ml5-spark:latest` with the reusable `ml5-spark-cache:/cache` volume. The engine has only been checked offline on macOS. W9 observations **[M]** come from `benchmark-logs/WAVE_9_LEADERBOARD.md`. Time includes weight conversion, calibration, warmup and graph capture.
+All W10 entries are **[E] qualification targets** for `ml5-spark:latest` with the reusable `ml5-spark-cache:/cache` volume. The engine has only been checked offline on macOS. W9 observations **[M]** come from historical cluster baselines. Time includes weight conversion, calibration, warmup and graph capture.
 
 | Metric | TP4 ring [E] | TP3 chain [E] |
 |---|---:|---:|

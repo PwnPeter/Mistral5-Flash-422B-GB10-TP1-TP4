@@ -72,7 +72,7 @@ TIMEOUT = 14400  # NVMe streaming can take much longer than a resident run.
 @contextmanager
 def request(base_url, path, payload=None, timeout=TIMEOUT):
     # Direct connection, no HTTP proxy or redirects. Only send credentials on the API host.
-    match = re.fullmatch(r"http://(localhost|127\.0\.0\.1|192\.168\.(?:180\.1|182\.2|184\.3|186\.4)):(\d{1,5})/?", base_url)
+    match = re.fullmatch(r"http://(localhost|127\.0\.0\.1|198\.18\.(?:180\.1|182\.2|184\.3|186\.4)):(\d{1,5})/?", base_url)
     if not match:
         raise ValueError("use http://127.0.0.1:PORT or the selected CX7 rank-0 origin")
     host = "127.0.0.1" if match[1] == "localhost" else match[1]

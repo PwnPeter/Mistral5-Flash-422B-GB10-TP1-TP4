@@ -24,8 +24,8 @@ from sparknet.topology import render  # noqa: E402
 
 HEAD, WORKERS = "spark-node-a", ["spark-node-b", "spark-node-d", "spark-node-c"]
 RANKS = [HEAD, *WORKERS]
-WIFI = re.compile(r"192\.168\.10\.|wlP9s9")
-NAMES = {name.split("-")[1]: name for name in RANKS}
+WIFI = re.compile(r"198\.51\.100\.|wlP9s9")
+NAMES = {name.split("-")[-1]: name for name in RANKS}
 # Every choice of nodes: who has which rank, and the address on a cable between them where the others reach it.
 LAYOUTS = {
     "--tp 4": {"a": "198.18.180.1", "b": "198.18.182.2", "d": "198.18.184.3", "c": "198.18.186.4"},
