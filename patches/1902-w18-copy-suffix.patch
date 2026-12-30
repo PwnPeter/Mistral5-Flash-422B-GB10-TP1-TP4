@@ -1,0 +1,48 @@
+Wave 18 CopySuffix. Once a step's tokens are in the requests' histories and the MTP
+layer has drafted, a request whose last tokens occur earlier in its own history
+drafts what followed them there. ml5_spark/sm121.py has the kernel. The histories
+move from the host's memory to the GPU's, as for vLLM's own suffix drafter.
+
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -215,6 +215,7 @@
+     get_uniform_decode_token_count,
+ )
+ from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
++from ml5_spark import sm121
+ 
+ logger = init_logger(__name__)
+ 
+@@ -310,9 +311,9 @@
+ 
+         self.num_speculative_steps = vllm_config.num_speculative_tokens
+         num_prefill_lookahead = max(1, vllm_config.num_prefill_lookahead_tokens)
+-        use_dense_all_token_ids = (
+-            self.speculative_config is not None
+-            and self.speculative_config.speculator_config.prefer_dense_token_history
++        use_dense_all_token_ids = self.speculative_config is not None and (
++            self.speculative_config.speculator_config.prefer_dense_token_history
++            or sm121.COPY_SUFFIX > 0
+         )
+ 
+         # General request states.
+@@ -2615,6 +2616,19 @@
+                     num_speculative_tokens=num_spec_tokens,
+                     dp_sync_state=dp_sync_state,
+                     mm_inputs=mm_inputs,
++                )
++            if sm121.COPY_SUFFIX and num_spec_tokens > 0 and draft_tokens.shape[0] > 0:
++                cache = self.speculator.draft_logits
++                sm121.copy_suffix(
++                    torch.cuda.current_stream().cuda_stream,
++                    sm121.COPY_SUFFIX,
++                    draft_tokens,
++                    input_batch.idx_mapping,
++                    num_sampled,
++                    self.req_states.all_token_ids.gpu,
++                    self.req_states.total_len.gpu,
++                    self.sampler.sampling_states.temperature.gpu,
++                    *(() if cache is None else (cache.values, cache.row_mapping)),
+                 )
+             if self.pcp_manager is not None:
+                 self.pcp_manager.sync_drafts(

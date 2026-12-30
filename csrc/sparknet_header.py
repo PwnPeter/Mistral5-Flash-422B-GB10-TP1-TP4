@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Emit Sparknet's own flag waits for the seven cluster coordinator rank positions at build time."""
+"""Emit Sparknet's own flag waits for the nine cluster coordinator rank positions (TP2/TP3/TP4) at build time."""
 from pathlib import Path
 import re
 import runpy
@@ -7,7 +7,7 @@ import runpy
 source = Path(__file__).resolve().parents[1] / "third_party/sparknet/sparknet/oneshot/_device.py"
 render = runpy.run_path(str(source))["render_source"]
 cases = []
-for world in (3, 4):
+for world in (2, 3, 4):
     for rank in range(world):
         name = f"roce{world}{rank}"
         # The smallest fused message is 11 KiB, always on both rails.

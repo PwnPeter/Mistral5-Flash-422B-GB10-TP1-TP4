@@ -214,6 +214,69 @@ class ResidualRows(unittest.TestCase):
                     spatial.prepare_qkv(model, group)
                 self.assertTrue(all(m._ml5_qkv_gather is None for m in layers))
 
+    def test_chain3_single_packed_relay_starts_shared_before_routed_gemms(self):
+        from ml5_spark import spatial
+        from types import SimpleNamespace
+
+        x = torch.empty(3, 5632, dtype=torch.bfloat16)
+        packets = torch.arange(3 * x.numel() * 33 // 32).byte().view(3, -1)
+        values, scales = spatial._planes(packets, x, 8)
+        order = []
+
+        def send(rows, dim):
+            order.append("relay")
+            self.assertEqual((rows.shape[1], dim), (16, 0))
+            self.assertTrue(torch.equal(rows.flatten(), packets[0]))
+            self.assertEqual(rows.numel() * 64, x.nbytes * 33)
+            return packets.view(-1, 16)
+
+        def shared(act):
+            order.append("shared")
+            self.assertTrue(torch.equal(act.data.view(torch.uint8), values.view(torch.uint8)))
+            self.assertTrue(torch.equal(act.scale, scales))
+            return routed * 2
+
+        def experts(a, logits):
+            router.then()
+            order.append("routed")
+            return a
+
+        routed = torch.ones(8, 8)
+        router = SimpleNamespace(then=None)
+        experts.router = SimpleNamespace(custom_routing_function=router)
+        layer = SimpleNamespace(streamed=False, asks_ahead=False, _overlap_shared_experts=True, up_sharded=True,
+                                reduce_combined=False, experts=experts, routed_expert_norm=lambda a: a,
+                                routed_expert_up_proj=lambda a: (a, None), hidden_size=8)
+        main, side, fork, done = (mock.Mock() for _ in range(4))
+        with (mock.patch.object(spatial, "CHAIN3", True),
+              mock.patch("vllm.distributed.tensor_model_parallel_all_gather", side_effect=send),
+              mock.patch.object(spatial, "quantize_rows", return_value=packets[:1]),
+              mock.patch.dict(moe._OVERLAP_SHARED_REG, {id(layer): (shared, side, fork, done)}),
+              mock.patch.object(moe, "_OVERLAP_GATHER", 2),
+              mock.patch.object(moe, "tensor_model_parallel_all_reduce", lambda a: a),
+              mock.patch.object(torch.cuda, "current_stream", return_value=main),
+              mock.patch.object(torch.cuda, "stream", return_value=contextlib.nullcontext())):
+            _, combined = moe.MistralLatentMoE.forward(
+                layer, lambda: spatial.gather_ffn(x, 8), x, x, router_logits=x, routed_input=routed,
+                gather_routed=lambda a: a, scatter=lambda a: a)
+            self.assertEqual(order, ["relay", "shared", "routed"])
+            self.assertIsNone(router.then)
+            self.assertTrue(torch.equal(combined, routed * 3))
+            main.wait_event.assert_called_once_with(done)
+
+            # Decode receives both planes from the fused mixer. The op schema
+            # carries both through the join even under graph compilation.
+            act = spatial.gather_ffn(x, 8)
+            order.clear()
+            layer.experts = lambda a, _: order.append("routed") or a
+            with mock.patch.object(torch.compiler, "is_compiling", return_value=True):
+                _, combined = moe.MistralLatentMoE.forward(
+                    layer, act, x, x, router_logits=x, routed_input=routed)
+            self.assertEqual(order, ["shared", "routed"])
+            self.assertTrue(torch.equal(combined, routed * 3))
+            fake = moe._ml5_shared_experts_join_fake(routed, act.data, routed.bfloat16(), id(layer), 8, act.scale)
+            self.assertEqual((fake.shape, fake.dtype), (routed.shape, torch.bfloat16))
+
     def test_ffn_planar_gathers_and_shared_split(self):
         from ml5_spark import spatial
         from types import SimpleNamespace

@@ -2,7 +2,8 @@
 //
 // The GPU side of the expert pager (see ml5_pager.c for the host side):
 //
-//   ml5_post   asks for the experts of a decode step, and says where the resident ones are.
+//   ml5_post   asks for the experts of a decode step, and says where the resident ones are. It also
+//              passes on which ones the next MoE layer will probably need (prestage.h).
 //   ml5_fill   copies the missing ones into their slots as they arrive, then says where they are.
 //   ml5_copy   copies whole records from staging buffers into slots: a prefill's, and the first ones.
 //
@@ -54,6 +55,9 @@ struct Ml5StepArgs {
   Ml5Slots slots;
   int count;  // of ids
   int layer;
+  const int32_t* guesses;  // ids that the next MoE layer will probably need, -1 for none
+  int guess_count;
+  uint32_t guess_layer;    // or ML5_NO_GUESS
 };
 
 struct Ml5CopyArgs {
@@ -135,10 +139,10 @@ __device__ __forceinline__ void copy_part(const char* record, const Ml5Slots& to
 
 __global__ void post(const Ml5StepArgs a) {
   constexpr int kWords = ML5_EXPERTS / 32;
-  __shared__ uint32_t wanted[kWords], missed;
+  __shared__ uint32_t wanted[kWords], guessed[kWords], missed;
   const int tid = threadIdx.x;
   if (tid == 0) missed = 0;
-  for (int w = tid; w < kWords; w += kThreads) wanted[w] = 0;
+  for (int w = tid; w < kWords; w += kThreads) wanted[w] = guessed[w] = 0;
   __syncthreads();
   for (int i = tid; i < a.count; i += kThreads) {
     const int32_t id = a.ids[i];
@@ -147,6 +151,10 @@ __global__ void post(const Ml5StepArgs a) {
     if (slot < 0 && is_expert(id)) atomicOr(&missed, 1u);
     a.resident[i] = slot;
     a.arrived[i] = -1;  // safe even on runtimes without conditional graphs
+  }
+  for (int i = tid; i < a.guess_count; i += kThreads) {
+    const int32_t id = a.guesses[i];
+    if (is_expert(id)) atomicOr(&guessed[id / 32], 1u << id % 32);
   }
   for (int i = tid; i < ML5_FILLS; i += kThreads) a.state->landed[i] = 0;
   __syncthreads();
@@ -157,10 +165,14 @@ __global__ void post(const Ml5StepArgs a) {
     a.state->missed = missed;
   }
   __syncthreads();
-  for (int w = tid; w < kWords; w += kThreads) store_pinned(&a.mailbox->wanted[w], wanted[w]);
+  for (int w = tid; w < kWords; w += kThreads) {
+    store_pinned(&a.mailbox->wanted[w], wanted[w]);
+    store_pinned(&a.mailbox->guessed[w], guessed[w]);
+  }
   if (tid == 0) {
     a.state->claimed = a.state->finished = 0;
     store_pinned(&a.mailbox->layer, a.layer);
+    store_pinned(&a.mailbox->guess_layer, a.guess_layer);
   }
   __threadfence_system();
   __syncthreads();
@@ -268,7 +280,7 @@ int ml5_unmap(void* host) {
 int ml5_pager_abi(void) { return static_cast<int>(sizeof(Ml5StepArgs) << 20 | sizeof(Ml5CopyArgs) << 10 | sizeof(Ml5State)); }
 
 int ml5_post(void* stream, const Ml5StepArgs* args) {
-  if (args->count < 0 || args->count > ML5_FILLS) return cudaErrorInvalidValue;
+  if (args->count < 0 || args->count > ML5_FILLS || args->guess_count < 0 || args->guess_count > ML5_FILLS) return cudaErrorInvalidValue;
   const cudaLaunchConfig_t config = on(stream, 1);
   return cudaLaunchKernelEx(&config, post, *args);
 }

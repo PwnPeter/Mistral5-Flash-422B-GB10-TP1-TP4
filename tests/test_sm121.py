@@ -113,7 +113,7 @@ class WideResidualTest(unittest.TestCase):
         )
         rt._counter_indices = lambda n: RoceOneshotAllReduce._counter_indices(rt, n)
         comm = SimpleNamespace(disabled=False, _runtime=rt)
-        for topology, world in (("chain3", 3), ("ring4", 4)):
+        for topology, world in (("direct", 2), ("chain3", 3), ("ring4", 4)):
             for rank in range(world):
                 with mock.patch.multiple(rt, topology=topology, world_size=world, rank=rank):
                     for m in (1, 3, 4, 12, 16):
@@ -208,6 +208,108 @@ class WideResidualTest(unittest.TestCase):
     def test_bad_launch_raises(self):
         with self.assertRaisesRegex(RuntimeError, "invalid argument"):
             Case(1, 8192).run()
+
+
+def copied(text, minimum):
+    """The three drafts for a request that holds ``text``, or None: what followed the longest earlier
+    match of its last tokens (up to 32 count, the latest wins a tie), going round when it is short."""
+    best = (0, 0)
+    for end in range(1, len(text)):
+        length = 0
+        while length < min(end, 32) and text[end - 1 - length] == text[-1 - length]:
+            length += 1
+        best = max(best, (length, end))
+    length, end = best
+    return [text[end + k % (len(text) - end)] for k in range(3)] if length >= minimum else None
+
+
+class CopySuffixTest(unittest.TestCase):
+    """What a request has already written once is the best draft of what comes next."""
+
+    WIDTH, VOCAB = 701, 512  # so that rows start anywhere in a 128-bit pack
+
+    def run_batch(self, texts, minimum=4, temperature=0.0, sampled=1, slots=None, logits=None, rows=None):
+        """The drafts of a batch whose request ``i`` sits in slot ``slots[i]``. MTP drafted -7."""
+        slots = list(range(len(texts))) if slots is None else slots
+        # A slot had other requests before, whose tokens still lie behind the new one's.
+        history = torch.full((max(slots) + 2, max(self.WIDTH, *map(len, texts))), 7, dtype=torch.int32)
+        length = torch.zeros(len(history), dtype=torch.int32)
+        for slot, text in zip(slots, texts, strict=True):
+            if slot >= 0:
+                history[slot, : len(text)], length[slot] = torch.tensor(text, dtype=torch.int32), len(text)
+        per_row = lambda value, dtype: torch.as_tensor(value, dtype=dtype).expand(len(texts)).contiguous()  # noqa: E731
+        drafts = torch.full((len(texts), 3), -7)
+        sm121.copy_suffix(
+            0, minimum, drafts, torch.tensor(slots), per_row(sampled, torch.int32), history, length,
+            torch.full((len(history),), temperature), logits, rows,
+        )  # fmt: skip
+        return drafts.tolist()
+
+    def test_it_drafts_what_followed_the_longest_earlier_match(self):
+        g = torch.Generator().manual_seed(18)
+        texts = []
+        for trial in range(60):
+            # A small alphabet repeats itself at every length, a large one hardly ever.
+            text = torch.randint(0, (2, 4, 400)[trial % 3], (int(torch.randint(1, self.WIDTH, (1,), generator=g)),), generator=g).tolist()
+            if trial % 2 and len(text) > 90:  # and a long passage that comes back word for word
+                start, size = int(torch.randint(0, 40, (1,), generator=g)), 4 + trial % 40
+                text = text[:-size] + text[start : start + size]
+            texts.append(text)
+        texts += [[7] * n for n in (1, 2, 5, 6, 40, self.WIDTH)] + [[1, 2, 3] * 40, [1, 2, 3, 4] * 2]
+        found = 0
+        for minimum in (4, 16):
+            wanted = [copied(text, minimum) for text in texts]
+            self.assertEqual(self.run_batch(texts, minimum), [draft or [-7] * 3 for draft in wanted])
+            found += sum(draft is not None for draft in wanted)
+        self.assertGreater(found, 40)
+        self.assertLess(found, 2 * len(texts) - 20)
+
+    def test_a_long_history_is_searched_to_its_start(self):
+        end, texts = [*range(100, 140)], []  # each thread reads every 1,024th token, and 8,192 at a time
+        for places in ({5: end}, {5: end[20:], 5 + 1024: end[20:]}, {5: end, 5 + 8192: end}, {5: end, 3000: end[8:]}, {5: end, 3000: end[9:]}):
+            texts.append([*range(1000, 20963)] + end)
+            for start, passage in places.items():
+                texts[-1][start : start + len(passage)] = passage
+        wanted = [copied(text, 16) for text in texts]
+        # Beyond 32 tokens a longer match is no better, and the later one wins.
+        self.assertEqual([draft[0] - 1000 for draft in wanted], [45, 25 + 1024, 45 + 8192, 3032, 45])
+        self.assertEqual(self.run_batch(texts, 16), wanted)
+
+    def test_requests_without_a_new_token_keep_their_drafts(self):
+        loop = [1, 2, 3, 4] * 9
+        self.assertEqual(self.run_batch([loop, loop, loop], sampled=[1, 0, 2]), [[1, 2, 3], [-7] * 3, [1, 2, 3]])
+        self.assertEqual(self.run_batch([loop, loop], slots=[-1, 3]), [[-7] * 3, [1, 2, 3]])
+
+    def test_a_token_outside_the_vocabulary_is_never_drafted(self):
+        # Image placeholders sit in the history too.
+        text = [1, 2, 3, 4, 5, self.VOCAB, 6, 1, 2, 3, 4, 5]
+        logits = torch.zeros(1, 3, self.VOCAB, dtype=BF16)
+        self.assertEqual(self.run_batch([text], logits=logits), [[-7] * 3])
+
+    def test_sampling_sees_a_copied_draft_as_certain(self):
+        """Rejection sampling stays exact only against the distribution a draft came from: here one token."""
+        loop, new = [1, 2, 3, 4] * 9, list(range(40))
+        for dtype in (BF16, torch.float32):
+            for temperature in (0.0, 0.01, 1.3):
+                with self.subTest(dtype=dtype, temperature=temperature):
+                    before = torch.randn(4, 3, self.VOCAB, generator=torch.Generator().manual_seed(1)).to(dtype)
+                    logits = before.clone()
+                    # Slot 2 has its logits in row 1 here, slot 0 on another rank, and slot 1 nothing to copy.
+                    where = torch.tensor([-1, 0, 1, 2, 3], dtype=torch.int32)
+                    drafts = self.run_batch([loop, new, loop], slots=[0, 1, 2], temperature=temperature, logits=logits, rows=where)
+                    self.assertEqual(drafts, [[1, 2, 3], [-7] * 3, [1, 2, 3]])
+                    if temperature:
+                        chance = torch.softmax(logits[1].float() / temperature, -1)
+                        self.assertTrue(torch.equal(chance, torch.nn.functional.one_hot(torch.tensor([1, 2, 3]), self.VOCAB).float()))
+                        self.assertTrue(logits[1].isfinite().all())
+                        logits[1] = before[1]
+                    self.assertTrue(torch.equal(logits, before), "another request's logits changed")
+
+    def test_without_the_logits_sampled_requests_keep_their_drafts(self):
+        loop = [1, 2, 3, 4] * 9
+        self.assertEqual(self.run_batch([loop], temperature=0.7), [[-7] * 3])
+        self.assertEqual(self.run_batch([loop], temperature=0.7, logits=torch.zeros(3, 3, self.VOCAB, dtype=torch.float16)), [[-7] * 3])
+        self.assertEqual(self.run_batch([loop]), [[1, 2, 3]])
 
 
 class Request(ctypes.Structure):

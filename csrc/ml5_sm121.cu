@@ -5,6 +5,8 @@
 //   ml5_l2_prefetch               paced bulk L2 prefetch of the weights read next, launched on
 //                                 a side stream while an all-reduce leaves the memory bus idle.
 //   ml5_wide_write_read_rms_norm  the ML5 wide-residual write + one or two reads + RMSNorm.
+//   ml5_draft_rescore             bit-exact native BF12+CSR candidate rescoring for the Q2 draft head.
+//   ml5_copy_suffix               drafts that repeat what a request has already written.
 //
 // Plain C entry points, called through ctypes (ml5_spark/sm121.py). They return a cudaError_t.
 // tests/cuda_shim/ runs this same file on a CPU.
@@ -28,6 +30,8 @@ constexpr int kMaxChunks = 3;   // packs per thread: hidden_size <= 256 * 8 * 3
 constexpr int kSpans = 4;       // weight ranges per prefetch window
 constexpr int kChunkBytes = 65536;
 constexpr int kBurstChunks = 2;
+constexpr int kMatch = 32;      // tokens of a match that count
+constexpr int kAhead = 8;       // packs of history in flight per thread
 
 }  // namespace
 
@@ -55,6 +59,20 @@ struct Ml5WideArgs {
   unsigned long long* q[2];
   unsigned char* scales[2];
   Ml5Roce roce;
+};
+
+struct Ml5SuffixArgs {
+  const int* history;           // [slots, history_stride], each request's prompt and answer
+  const int* length;            // [slots]
+  const float* temperature;     // [slots], 0 for greedy
+  const int* logit_row;         // [slots], -1 on the ranks without them; null when a slot is its own row
+  const long long* slot;        // [rows], -1 for a padded row
+  const int* sampled;           // [rows], how many tokens this step added
+  long long* drafts;            // [rows, depth]
+  char* logits;                 // [logit rows, depth, vocab], or null: then only greedy requests copy
+  long long history_stride;
+  int depth, vocab, minimum;
+  int logit_bytes;              // 2 for BF16, 4 for FP32
 };
 
 namespace {
@@ -107,6 +125,41 @@ __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
   for (int step = 16; step > 0; step >>= 1) v += __shfl_xor_sync(0xffffffffu, v, step);
   return v;
+}
+
+// Only MTP candidates read the lossless target shard. One 128-thread CTA per candidate,
+// one thread per column of the b12x 16 x 128 tile. Escapes are zero in dense.
+__global__ void draft_rescore(const uint16_t* x, const int64_t* ids,
+                              const uint8_t* dense, const int32_t* ptr, const uint32_t* csr,
+                              uint64_t lo, uint64_t hi, int width, int start, int topk, float* packet) {
+  const int at = blockIdx.x, row = static_cast<int>(ids[at]), t = threadIdx.x;
+  const int m = at / topk, j = at % topk;
+  const size_t offset = static_cast<size_t>(row / 16) * (width / 128) * 3072u;
+  const int sm = (row % 16) * 128 + t;
+  const int exp = 2048 + (row % 8) * 128 + (t / 32) * 32 + ((row / 8) % 2) * 16 + (t % 32) / 2;
+  x += static_cast<size_t>(m) * width;
+  float sum = 0;
+  for (int k = 0; k < width; k += 128) {
+    const uint8_t* tile = dense + offset + static_cast<size_t>(k / 128) * 3072u;
+    const unsigned code = (tile[exp] >> ((t & 1) * 4)) & 15;
+    const unsigned e = ((code < 8 ? lo : hi) >> ((code & 7) * 8)) & 255;
+    const unsigned b = tile[sm];
+    const unsigned bits = ((b & 128) << 8) | (e << 7) | (b & 127);
+    sum += __uint_as_float(bits << 16) * __uint_as_float(unsigned(x[k + t]) << 16);
+  }
+  for (int i = ptr[row] + t; i < ptr[row + 1]; i += 128) {
+    const unsigned pair = csr[i];
+    sum += __uint_as_float(pair & 0xffff0000u) * __uint_as_float(unsigned(x[pair & 65535]) << 16);
+  }
+  __shared__ float partial[4];
+  const float value = warp_sum(sum);
+  if (!(t & 31)) partial[t / 32] = value;
+  __syncthreads();
+  if (!t) {
+    const int base = m * (2 * topk) + j;
+    packet[base] = static_cast<float>(start + row);
+    packet[base + topk] = (partial[0] + partial[1]) + (partial[2] + partial[3]);
+  }
 }
 
 __device__ __forceinline__ float sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
@@ -223,7 +276,7 @@ __global__ void wide_write_read_rms_norm(const Ml5WideArgs a) {
 #pragma unroll
         for (int rank = 0; rank < WORLD; ++rank) {
           float part[kLanes];
-          unpack(rank == a.roce.rank ? local[offset] : peer_pack(a.roce, rank, seq, offset), part);
+          unpack(rank == a.roce.rank ? dependent_load(local + offset) : peer_pack(a.roce, rank, seq, offset), part);
 #pragma unroll
           for (int i = 0; i < kLanes; ++i) update[i] = rank ? update[i] + part[i] : part[i];
         }
@@ -231,11 +284,11 @@ __global__ void wide_write_read_rms_norm(const Ml5WideArgs a) {
 #pragma unroll
         for (int i = 0; i < kLanes; ++i) update[i] = round_bf16(update[i]);
       } else {
-        unpack(a.update[row * a.update_stride + p], update);
+        unpack(dependent_load(&a.update[row * a.update_stride + p]), update);
       }
       if (a.extra_update) {
         float extra[kLanes];
-        unpack(a.extra_update[row * a.extra_stride + p], extra);
+        unpack(dependent_load(&a.extra_update[row * a.extra_stride + p]), extra);
 #pragma unroll
         for (int i = 0; i < kLanes; ++i) update[i] += extra[i];
       }
@@ -243,7 +296,7 @@ __global__ void wide_write_read_rms_norm(const Ml5WideArgs a) {
 #pragma unroll
     for (int s = 0; s < kStreams; ++s) {
       float x[kLanes];
-      unpack(a.streams[row * a.streams_stride + s * a.packs + p], x);
+      unpack(dependent_load(&a.streams[row * a.streams_stride + s * a.packs + p]), x);
       if (WRITE) {
 #pragma unroll
         for (int i = 0; i < kLanes; ++i) x[i] = fmaf(update[i], s_write[s], x[i] * s_keep[s]);
@@ -343,14 +396,97 @@ __global__ void l2_prefetch(const Ml5PrefetchArgs a) {
   }
 }
 
+// One block per batch row looks its request's last tokens up in the request's own history. What
+// followed their longest earlier match, if that is long enough, replaces the drafts. All ranks hold
+// the same history, so they copy the same tokens without a word to each other.
+__global__ void copy_suffix(const Ml5SuffixArgs a) {
+  __shared__ unsigned found;  // length << 26 | end of the best match, so that the latest wins a tie
+  const long long slot = a.slot[blockIdx.x];
+  if (slot < 0 || a.sampled[blockIdx.x] <= 0) return;
+  const int n = a.length[slot];
+  const bool samples = a.temperature[slot] != 0.0f;
+  if (n <= a.minimum || (samples && !a.logits)) return;
+  const int* text = a.history + slot * a.history_stride;
+  const unsigned last = text[n - 1];
+  if (!threadIdx.x) found = 0;
+  __syncthreads();
+
+  // A row can start inside a 128-bit pack.
+  const int head = (reinterpret_cast<uintptr_t>(text) & 15) / 4, packs = (head + n + 2) / 4;
+  const uint4* history = reinterpret_cast<const uint4*>(text - head);
+  unsigned best = 0;
+  // From the end: once this thread has a full match, all it has not read yet is older.
+  for (int round = (packs - 1) / (kThreads * kAhead); round >= 0 && best >> 26 < kMatch; --round) {
+    uint4 pack[kAhead];
+#pragma unroll
+    for (int i = 0; i < kAhead; ++i) {
+      const int at = (round * kAhead + i) * kThreads + threadIdx.x;
+      pack[i] = at < packs ? history[at] : make_uint4(0, 0, 0, 0);
+    }
+    unsigned hits = 0;
+#pragma unroll
+    for (int i = 0; i < kAhead; ++i)
+      hits |= ((pack[i].x == last) | (pack[i].y == last) << 1 | (pack[i].z == last) << 2 | (pack[i].w == last) << 3) << 4 * i;
+    while (hits && best >> 26 < kMatch) {
+      const int bit = 31 - __clz(hits);
+      hits ^= 1u << bit;
+      const int at = ((round * kAhead + bit / 4) * kThreads + threadIdx.x) * 4 + bit % 4 - head;
+      if (at < 0 || at >= n - 1) continue;
+      int length = 1;
+      while (length < kMatch && length <= at && text[at - length] == text[n - 1 - length]) ++length;
+      const unsigned match = static_cast<unsigned>(length) << 26 | (at + 1);
+      if (match > best) best = match;
+    }
+  }
+  if (best) atomicMax(&found, best);
+  __syncthreads();
+
+  if (found >> 26 < static_cast<unsigned>(a.minimum)) return;
+  const int end = found & ((1u << 26) - 1), period = n - end;
+  for (int k = 0; k < a.depth; ++k)
+    if (static_cast<unsigned>(text[end + k % period]) >= static_cast<unsigned>(a.vocab)) return;
+  const long long row = !samples ? -1 : a.logit_row ? a.logit_row[slot] : slot;
+  for (int k = 0; k < a.depth; ++k) {
+    const int token = text[end + k % period];
+    if (!threadIdx.x) a.drafts[blockIdx.x * a.depth + k] = token;
+    if (row < 0) continue;
+    // The verifier has to see the distribution this draft came from: it was certain. Far below
+    // any logit instead of -inf, which would not survive the arithmetic there.
+    uint4* chances = reinterpret_cast<uint4*>(a.logits + (row * a.depth + k) * a.vocab * a.logit_bytes);
+    const int lanes = 16 / a.logit_bytes;
+    for (int i = threadIdx.x; i < a.vocab / lanes; i += kThreads) {
+      const uint32_t never = a.logit_bytes == 2 ? 0xc980c980u : 0xc9800000u;  // -2^20
+      uint32_t w[4] = {never, never, never, never};
+      if (token / lanes == i) {
+        const int byte = token % lanes * a.logit_bytes;
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+          if (byte / 4 == j) w[j] = a.logit_bytes == 2 ? never & (byte % 4 ? 0x0000ffffu : 0xffff0000u) : 0;
+      }
+      chances[i] = make_uint4(w[0], w[1], w[2], w[3]);
+    }
+  }
+}
+
 }  // namespace
 
 extern "C" {
 
-// Packs both struct sizes, so Python can check that its mirror has the same layout.
-int ml5_abi(void) { return static_cast<int>(sizeof(Ml5WideArgs) << 16 | sizeof(Ml5PrefetchArgs)); }
+// Packs the struct sizes, so Python can check that its mirror has the same layout.
+int ml5_abi(void) { return static_cast<int>(sizeof(Ml5WideArgs) << 20 | sizeof(Ml5SuffixArgs) << 10 | sizeof(Ml5PrefetchArgs)); }
 
 const char* ml5_error_string(int error) { return cudaGetErrorString(static_cast<cudaError_t>(error)); }
+
+int ml5_draft_rescore(void* stream, const uint16_t* x, const int64_t* ids,
+                      const uint8_t* dense, const int32_t* ptr, const uint32_t* csr,
+                      uint64_t lo, uint64_t hi, int width, int start, int rows, int topk, float* packet) {
+  if (rows <= 0 || topk <= 0 || width <= 0 || width % 128) return cudaErrorInvalidValue;
+  cudaLaunchConfig_t config = {};
+  config.gridDim = dim3(rows * topk);
+  config.blockDim = dim3(128);
+  config.stream = static_cast<cudaStream_t>(stream);
+  return cudaLaunchKernelEx(&config, draft_rescore, x, ids, dense, ptr, csr, lo, hi, width, start, topk, packet);
+}
 
 int ml5_l2_prefetch(void* stream, const Ml5PrefetchArgs* args) {
   cudaLaunchConfig_t config = {};
@@ -358,6 +494,15 @@ int ml5_l2_prefetch(void* stream, const Ml5PrefetchArgs* args) {
   config.blockDim = dim3(1);
   config.stream = static_cast<cudaStream_t>(stream);
   return cudaLaunchKernelEx(&config, l2_prefetch, *args);
+}
+
+int ml5_copy_suffix(void* stream, const Ml5SuffixArgs* args, int rows) {
+  if (rows <= 0 || args->depth <= 0 || args->minimum <= 0) return cudaErrorInvalidValue;
+  cudaLaunchConfig_t config = {};
+  config.gridDim = dim3(rows);
+  config.blockDim = dim3(kThreads);
+  config.stream = static_cast<cudaStream_t>(stream);
+  return cudaLaunchKernelEx(&config, copy_suffix, *args);
 }
 
 int ml5_wide_write_read_rms_norm(void* stream, const Ml5WideArgs* args, int rows) {
@@ -374,16 +519,17 @@ int ml5_wide_write_read_rms_norm(void* stream, const Ml5WideArgs* args, int rows
   if (args->roce.counters) {
     const auto& r = args->roce;
     if (!args->update || rows > 16 || r.rows != rows || (args->packs % 16)
-        || r.world < 3 || r.world > 4 || r.rank < 0 || r.rank >= r.world
+        || r.world < 2 || r.world > 4 || r.rank < 0 || r.rank >= r.world
         || r.slot_bytes < rows * args->packs * 16 || args->update_stride != args->packs)
       return cudaErrorInvalidValue;
     int blocks = 1;
     while (blocks < rows) blocks *= 2;
     config.gridDim = dim3(blocks);
-    void (*const fused[2][2])(const Ml5WideArgs) = {
+    void (*const fused[3][2])(const Ml5WideArgs) = {
+        {wide_write_read_rms_norm<1, true, 2>, wide_write_read_rms_norm<2, true, 2>},
         {wide_write_read_rms_norm<1, true, 3>, wide_write_read_rms_norm<2, true, 3>},
         {wide_write_read_rms_norm<1, true, 4>, wide_write_read_rms_norm<2, true, 4>}};
-    return cudaLaunchKernelEx(&config, fused[r.world - 3][args->read_logit[1] != nullptr], *args);
+    return cudaLaunchKernelEx(&config, fused[r.world - 2][args->read_logit[1] != nullptr], *args);
   }
   void (*const kernels[2][2])(const Ml5WideArgs) = {
       {wide_write_read_rms_norm<1, false>, wide_write_read_rms_norm<1, true>},

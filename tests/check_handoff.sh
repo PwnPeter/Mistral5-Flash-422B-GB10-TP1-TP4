@@ -13,7 +13,7 @@ trap 'rm -rf -- "$work"' EXIT
   printf '%s\n' '#include <stdatomic.h>' '#include <stdint.h>'
   sed -n '/^struct job {/,/^};/p; /^struct piece {/,/^};/p' csrc/ml5_pager.c
   echo 'struct ml5_pager { atomic_uint_fast64_t bytes_read; atomic_uint flying; };'
-  sed -n '/^static int arrived(/,/^}/p' csrc/ml5_pager.c | sed '1s/^static //'
+  sed -n '/^static void publish(/,/^}/p; /^static int arrived(/,/^}/p' csrc/ml5_pager.c | sed 's/^static int/int/'
 } > "$work/completion.c"
 clang -target aarch64-none-elf -std=c11 -O2 -ffreestanding -Wall -Werror -S "$work/completion.c" -o "$work/arm.s"
 # On baseline AArch64 the acq_rel decrement uses an exclusive pair.

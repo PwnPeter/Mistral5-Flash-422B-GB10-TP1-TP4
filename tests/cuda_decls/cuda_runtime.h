@@ -16,7 +16,7 @@ struct dim3 { unsigned x, y, z; __host__ __device__ dim3(unsigned = 1, unsigned 
 
 __device__ void __syncthreads(), __threadfence(), __threadfence_system();
 __device__ float __shfl_xor_sync(unsigned mask, float, int lane_mask, int width = 32);
-__device__ unsigned atomicAdd(unsigned*, unsigned), atomicOr(unsigned*, unsigned);
+__device__ unsigned atomicAdd(unsigned*, unsigned), atomicOr(unsigned*, unsigned), atomicMax(unsigned*, unsigned);
 __device__ float __uint_as_float(unsigned);
 __host__ __device__ float rsqrtf(float), fmaf(float, float, float), expf(float);
 __device__ void cudaGridDependencySynchronize(), cudaTriggerProgrammaticLaunchCompletion();
@@ -36,7 +36,7 @@ struct cudaLaunchConfig_t {
 template <typename... Params, typename... Args>
 __host__ cudaError_t cudaLaunchKernelEx(const cudaLaunchConfig_t*, void (*kernel)(Params...), Args&&...);
 
-__device__ int __popc(unsigned);
+__device__ int __popc(unsigned), __clz(unsigned);
 __device__ unsigned __float_as_uint(float);
 __host__ __device__ float fmaxf(float, float), fabsf(float);
 __device__ unsigned __ballot_sync(unsigned, bool);

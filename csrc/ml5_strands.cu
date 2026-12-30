@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdlib.h>
+#include "dependent_load.cuh"
 
 namespace strands {
 struct Args {
@@ -145,7 +146,7 @@ __global__ void unpack(Args a) {
   // tile % steps in index(), including for the last, unpaired tile.
   const int block = run / runs, chunk = (run - block * runs) * steps + step;
   const int at = ((block * 16 + lane / 4) * a.k + column(chunk, step, steps, lane % 4)) / 16;
-  Trailer carry;
+  Trailer carry{};
   restore_tile(a, fetch(a, tile, lane, a.headers[tile], step, steps, &carry), at);
   if (step + 1 < steps)
     restore_tile(a, fetch(a, tile + 1, lane, a.headers[tile + 1], step + 1, steps, &carry), at + 1);
@@ -203,32 +204,30 @@ __device__ __forceinline__ void prefetch(const void* ptr, int bytes) {
 #endif
 }
 
-// A PDL successor must use coherent loads after its dependency wait.
-// Only immutable weight records are safe to read before that wait.
-__device__ __forceinline__ uint4 dependent_load(const uint4* src) {
-#ifdef ML5_CPU_SHIM
-  return *src;
-#else
-  // Unlike the immutable weights, activations are produced by the PDL
-  // predecessor. Keep them coherent and below the dependency wait.
-  uint4 x;
-  asm volatile("ld.global.ca.v4.u32 {%0,%1,%2,%3}, [%4];"
-               : "=r"(x.x), "=r"(x.y), "=r"(x.z), "=r"(x.w) : "l"(src) : "memory");
-  return x;
-#endif
-}
-
 template <bool InBounds = false>
 __device__ __forceinline__ uint4 load_x(const Args& a, int k, int row, int col, int half) {
   const int r = InBounds ? row : (row < a.rows ? row : a.rows - 1);
   return dependent_load(a.x + (r * k + col) / 8 + half);
 }
 
+// The thread index for the main loop. Were it the threadIdx.x that the epilogue uses, that value would
+// sit in a register all through the loop: it took the K=2816 and 5632 splits from 64 registers to 66.
+__device__ __forceinline__ unsigned thread_of_loop() {
+#ifdef ML5_CPU_SHIM
+  return threadIdx.x;
+#else
+  unsigned thread;
+  asm volatile("mov.u32 %0, %%tid.x;" : "=r"(thread));
+  return thread;
+#endif
+}
+
 // Logical splits follow the native FP32 reduction tree. Small N can spread
 // splits over SMs, while larger N can finish in shared memory in a single CTA.
 template <int M, bool Across, int K = 0, int S = 0, int W = 0, bool Deep = false>
 __global__ void gemv(Args a) {
-  const int lane = threadIdx.x % 32, warp = threadIdx.x / 32, row = lane / 4, quad = lane % 4;
+  const unsigned thread = W == 3 ? threadIdx.x : thread_of_loop();  // three warps take fewer with one read
+  const int lane = thread % 32, warp = thread / 32, row = lane / 4, quad = lane % 4;
   const int k = K ? K : a.k;
   const int splits = S ? S : a.splits, warps = W ? W : a.warps;
   const int block = Across ? blockIdx.x / splits : blockIdx.x;
@@ -237,7 +236,7 @@ __global__ void gemv(Args a) {
   const int start = logical * steps, base = block * chunks + start;
   float acc[M][4] = {};
   // Vector loads for the next record run beside unpack and MMA on this one.
-  Trailer carry;
+  Trailer carry{};
   Record next = fetch(a, base, lane, a.headers[base], 0, steps, &carry);
   constexpr int ahead = Deep ? 2 : 1;
   Record second_tile;

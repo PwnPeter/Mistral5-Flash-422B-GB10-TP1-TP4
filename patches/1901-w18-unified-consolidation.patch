@@ -1,0 +1,395 @@
+Wave 18 unified consolidation: TP2 next-MoE predictive pre-staging (csrc/prestage.h),
+chain3 packed early shared-expert overlap, doorbell-first TP4/TP2 shared-expert overlap,
+Q2/G64 draft head screening with exact native BF12+CSR shortlist rescoring, and
+thinking-boundary adaptive depth regime shifts.
+
+--- a/vllm/models/mistral/mistral_large5/nvidia/moe.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/moe.py
+@@ -3,13 +3,14 @@
+ """Latent shortcut MoE with clamped squared-ReLU activation for Mistral Large 5."""
+ 
+ import os
+-from collections.abc import Callable
++from collections.abc import Callable, Iterable
+ from functools import partial
++from itertools import pairwise
+ from typing import Literal, assert_never
+ 
+ import torch
+ from ml5_spark.projections import project
+-from ml5_spark import pager
++from ml5_spark import pager, spatial
+ from torch import nn
+ from transformers import PreTrainedConfig
+ 
+@@ -28,10 +29,14 @@
+ from vllm.model_executor.layers.linear import ReplicatedLinear, RowParallelLinear
+ from vllm.models.mistral.mistral_large5.nvidia.mlp import ClampedReLU2FeedForward
+ from vllm.models.mistral.mistral_large5.nvidia.sp_residual import local_router_logits
+-from vllm.models.mistral.mistral_large5.nvidia.wide_residual import WideResidualReadout
++from vllm.models.mistral.mistral_large5.nvidia.wide_residual import (
++    WideRead,
++    WideResidualReadout,
++    wide_reads,
++)
+ from vllm.platforms import current_platform
+ from vllm.triton_utils import tl, triton
+-from vllm.utils.torch_utils import direct_register_custom_op
++from vllm.utils.torch_utils import direct_register_custom_op, vllm_lib
+ from vllm.v1.worker.ubatching import dbo_enabled
+ 
+ _SHARED_EXPERT_STREAMS: dict[int, torch.cuda.Stream] = {}
+@@ -54,7 +59,14 @@
+     ffn_input: torch.Tensor,
+     dep: torch.Tensor,
+     layer_id: int,
++    scale: torch.Tensor | None = None,
+ ) -> torch.Tensor:
++    if scale is not None:
++        from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
++
++        ffn_input = QuantizedActivation(
++            ffn_input, scale, torch.bfloat16, ffn_input.shape, kMxfp8Dynamic
++        )
+     return _finish_shared(ffn_input, dep, layer_id, None)
+ 
+ 
+@@ -74,9 +86,39 @@
+     ffn_input: torch.Tensor,
+     dep: torch.Tensor,
+     layer_id: int,
++    scale: torch.Tensor | None = None,
++) -> torch.Tensor:
++    del ffn_input, layer_id, scale
++    return dep.new_empty(0)
++
++
++def _ml5_shared_experts_ar_fork(
++    ffn_input: torch.Tensor,
++    routed_output: torch.Tensor,
++    layer_id: int,
++) -> torch.Tensor:
++    """Doorbell-first overlap: ring the routed RoCE all-reduce on main BEFORE
++    launching shared_experts on the side stream so the NIC wire never waits
++    behind shared-expert SM occupancy."""
++    shared_experts, side_s, fork_ev, done_ev = _OVERLAP_SHARED_REG[layer_id]
++    main_s = torch.cuda.current_stream(routed_output.device)
++    main_s.record_event(fork_ev)
++    routed_output = tensor_model_parallel_all_reduce(routed_output)
++    side_s.wait_event(fork_ev)
++    with torch.cuda.stream(side_s):
++        out = shared_experts(ffn_input)
++    side_s.record_event(done_ev)
++    _OVERLAP_SHARED_OUT[layer_id] = out
++    return routed_output
++
++
++def _ml5_shared_experts_ar_fork_fake(
++    ffn_input: torch.Tensor,
++    routed_output: torch.Tensor,
++    layer_id: int,
+ ) -> torch.Tensor:
+     del ffn_input, layer_id
+-    return dep.new_empty(0)
++    return torch.empty_like(routed_output)
+ 
+ 
+ def _ml5_shared_experts_join(
+@@ -85,8 +127,9 @@
+     after: torch.Tensor,
+     layer_id: int,
+     out_dim: int,
++    scale: torch.Tensor | None = None,
+ ) -> torch.Tensor:
+-    del token, after, out_dim
++    del token, after, out_dim, scale
+     _, _, _, done_ev = _OVERLAP_SHARED_REG[layer_id]
+     torch.cuda.current_stream(ffn_input.device).wait_event(done_ev)
+     return _OVERLAP_SHARED_OUT.pop(layer_id)
+@@ -98,8 +141,11 @@
+     after: torch.Tensor,
+     layer_id: int,
+     out_dim: int,
++    scale: torch.Tensor | None = None,
+ ) -> torch.Tensor:
+-    del token, after, layer_id
++    del token, layer_id
++    if scale is not None:
++        return after.new_empty((ffn_input.shape[0], out_dim))
+     return ffn_input.new_empty((ffn_input.shape[0], out_dim))
+ 
+ 
+@@ -109,6 +155,12 @@
+     fake_impl=_ml5_shared_experts_fork_fake,
+ )
+ direct_register_custom_op(
++    op_name="ml5_shared_experts_ar_fork",
++    op_func=_ml5_shared_experts_ar_fork,
++    fake_impl=_ml5_shared_experts_ar_fork_fake,
++)
++vllm_lib.impl("ml5_shared_experts_ar_fork", _ml5_shared_experts_ar_fork, "CPU")
++direct_register_custom_op(
+     op_name="ml5_shared_experts_join",
+     op_func=_ml5_shared_experts_join,
+     fake_impl=_ml5_shared_experts_join_fake,
+@@ -118,7 +170,9 @@
+ _PAGED_MOES: dict[int, "MistralLatentMoE"] = {}
+ 
+ 
+-def _ml5_ask_for_experts(router_logits: torch.Tensor, moe_id: int) -> torch.Tensor:
++def _ml5_ask_for_experts(
++    router_logits: torch.Tensor, moe_id: int, streams: torch.Tensor | None = None
++) -> torch.Tensor:
+     moe = _PAGED_MOES[moe_id]
+     # A microbatch can yield to another forward on the very same layer.
+     # Route those locally in apply, where no pending top-k can be overwritten.
+@@ -127,18 +181,37 @@
+             router_logits, router_logits, moe.experts_per_token, True
+         )
+         layer = pager.layer(moe.experts_name)
+-        if router_logits.shape[0] <= pager.STEP_TOKENS:
++        if router_logits.shape[0] > pager.STEP_TOKENS:
++            layer.prefetch(moe.routed[1])
++        elif streams is None:
+             layer.ask(moe.routed[1])
+         else:
+-            layer.prefetch(moe.routed[1])
++            following = _PAGED_MOES[moe.following]
++            guess = pager.layer(following.experts_name), following.likely_experts(streams)
++            layer.ask(moe.routed[1], guess)
+     return router_logits
+ 
+ 
+ direct_register_custom_op(
+     op_name="ml5_ask_for_experts",
+     op_func=_ml5_ask_for_experts,
+-    fake_impl=lambda router_logits, moe_id: torch.empty_like(router_logits),
++    fake_impl=lambda router_logits, moe_id, streams=None: torch.empty_like(router_logits),
+ )
++
++
++def guess_ahead(layers: Iterable[nn.Module]) -> None:
++    """Have each paged MoE pass on what the next one will probably need, if the pager reads that early."""
++    if (paging := pager.pager()) is None or not paging.guesses:
++        return
++    moes = [
++        layer.mlp
++        for layer in layers
++        if isinstance(layer.mlp, MistralLatentMoE)
++        and layer.mlp.asks_ahead
++        and layer.mlp.shortcut_wide_residual is not None
++    ]
++    for moe, following in pairwise(moes):
++        moe.following = id(following)
+ 
+ RouterBiasSpace = Literal["logit", "score"]
+ 
+@@ -416,6 +489,7 @@
+         # A shortcut MoE routes on what the block starts with, so its experts can be
+         # asked for before the block's attention.
+         self.asks_ahead = self.streamed or (pager.pager() is not None and has_shortcut)
++        self.following: int | None = None  # see guess_ahead
+         factory = FusedMoEFactory
+         if self.streamed:
+             from astra_stream.runtime import StreamedExperts
+@@ -460,13 +534,23 @@
+                 torch.cuda.Event(enable_timing=False),
+             )
+ 
+-    def ask_for_experts(self, router_input: torch.Tensor) -> torch.Tensor | None:
++    def ask_for_experts(
++        self, router_input: torch.Tensor, streams: torch.Tensor
++    ) -> torch.Tensor | None:
+         """Have the experts of these tokens read. Returns the router's logits, for `forward`."""
+         if self.streamed:
+             self.experts.prefetch(router_input, self.gate)
+             return None
+         router_logits = project(self.gate, router_input)
+-        return torch.ops.vllm.ml5_ask_for_experts(router_logits, id(self))
++        return torch.ops.vllm.ml5_ask_for_experts(
++            router_logits, id(self), None if self.following is None else streams
++        )
++
++    def likely_experts(self, streams: torch.Tensor) -> torch.Tensor:
++        """What this MoE would route to if nothing were written to the streams before it."""
++        read = WideRead(self.shortcut_wide_residual, self.shortcut_norm)
++        logits = project(self.gate, wide_reads(streams, (read,))[1][0][0])
++        return self.routing_function(logits, logits, self.experts_per_token, True)[1]
+ 
+     @property
+     def takes_rows_later(self) -> bool:
+@@ -490,10 +574,11 @@
+     ) -> tuple[torch.Tensor | None, torch.Tensor]:
+         """Returns (routed, shared). With the up-projection sharded, routed is None
+         and shared holds both unless the caller adds the two before sending."""
++        chain = spatial.CHAIN3
+         overlap_shared = (
+             self._overlap_shared_experts
+             and (scatter is None or self.up_sharded)
+-            and (isinstance(ffn_input, torch.Tensor) or scatter is not None)
++            and (chain or isinstance(ffn_input, torch.Tensor) or scatter is not None)
+             # In a microbatched step the other half computes during the all-reduce.
+             and not dbo_enabled()
+         )
+@@ -522,8 +607,14 @@
+                 router_logits = project(self.gate, router_input)
+             if routed_input is None:
+                 routed_input, _ = self.routed_expert_down_proj(down_proj_input)
+-        early = None
+-        if overlap_shared and self.asks_ahead and isinstance(ffn_input, torch.Tensor):
++        early = scale = None
++        if chain and overlap_shared and first is None and isinstance(ffn_input, QuantizedActivation):
++            # Keep both planes live through the join, including in compiled decode.
++            scale = ffn_input.scale
++            early = torch.ops.vllm.ml5_shared_experts_fork(
++                ffn_input.data, routed_input, id(self), scale
++            )
++        elif overlap_shared and (self.asks_ahead or (chain and first is None)) and isinstance(ffn_input, torch.Tensor):
+             # Shortcut top-k is already posted. Shared experts can run during
+             # resident GEMMs and NVMe service, before the routed reduction.
+             early = torch.ops.vllm.ml5_shared_experts_fork(
+@@ -536,12 +627,15 @@
+             gather = ffn_input
+ 
+             def send_rows() -> None:
+-                nonlocal ffn_input
++                nonlocal ffn_input, early
+                 _, side, fork, _ = _OVERLAP_SHARED_REG[id(self)]
+                 torch.cuda.current_stream().record_event(fork)
+                 side.wait_event(fork)
+                 with torch.cuda.stream(side):
+                     ffn_input = gather()
++                if chain and overlap_shared:
++                    # Same side stream as the packet. Do not wait for routed GEMMs.
++                    early = _finish_shared(ffn_input, routed_input, id(self), None)
+ 
+             router.then = send_rows
+             try:
+@@ -555,20 +649,23 @@
+         if overlap_shared:
+             # SP is eager. Its activation can carry two tensors, outside the op schema.
+             if early is not None:
+-                tok, dependency = early, ffn_input
++                tok = early
++                dependency = ffn_input.data if isinstance(ffn_input, QuantizedActivation) else ffn_input
++                routed_output = tensor_model_parallel_all_reduce(routed_output)
+             elif first is not None or isinstance(ffn_input, QuantizedActivation):
+                 tok = _finish_shared(ffn_input, routed_output, id(self), first)
+                 dependency = ffn_input if isinstance(ffn_input, torch.Tensor) else ffn_input.data
++                routed_output = tensor_model_parallel_all_reduce(routed_output)
+             else:
+-                tok = torch.ops.vllm.ml5_shared_experts_fork(
++                routed_output = torch.ops.vllm.ml5_shared_experts_ar_fork(
+                     ffn_input, routed_output, id(self)
+                 )
++                tok = routed_output
+                 dependency = ffn_input
+-            routed_output = tensor_model_parallel_all_reduce(routed_output)
+             routed_output = self.routed_expert_norm(routed_output)
+             routed_output, _ = self.routed_expert_up_proj(routed_output)
+             shared_output = torch.ops.vllm.ml5_shared_experts_join(
+-                tok, dependency, routed_output, id(self), self.hidden_size
++                tok, dependency, routed_output, id(self), self.hidden_size, scale
+             )
+             if defer_add:
+                 return routed_output, shared_output
+--- a/vllm/models/mistral/mistral_large5/nvidia/model.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/model.py
+@@ -90,7 +90,7 @@
+     packed_hybrid_block_size,
+ )
+ from vllm.models.mistral.mistral_large5.nvidia.mlp import ClampedReLU2FeedForward
+-from vllm.models.mistral.mistral_large5.nvidia.moe import MistralLatentMoE
++from vllm.models.mistral.mistral_large5.nvidia.moe import MistralLatentMoE, guess_ahead
+ from vllm.models.mistral.mistral_large5.nvidia import prefetch
+ from vllm.models.mistral.mistral_large5.nvidia.prefetch import (
+     ENABLED as PREFETCH_ENABLED,
+@@ -474,7 +474,9 @@
+             and self.mlp.asks_ahead
+         ):
+             assert block_input[1][0] is not None
+-            router_logits = self.mlp.ask_for_experts(block_input[1][0])
++            router_logits = self.mlp.ask_for_experts(
++                block_input[1][0], residual_streams
++            )
+ 
+         if isinstance(self.self_attn, MistralGDPAttention):
+             assert normed is not None
+@@ -741,6 +743,7 @@
+                 "prefetch windows leave no sum to fuse"
+             )
+             attach_windows(self.layers[self.start_layer : self.end_layer])
++        guess_ahead(self.layers[self.start_layer : self.end_layer])
+ 
+         self.make_empty_intermediate_tensors = (
+             _make_empty_wide_residual_intermediate_tensors_factory(
+--- a/vllm/models/mistral/mistral_large5/nvidia/mtp.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/mtp.py
+@@ -3,6 +3,7 @@
+ """vLLM-native sequential MTP drafter (`MistralLarge5MTP`) for Mistral Large 5."""
+ 
+ import copy
++import os
+ from collections.abc import Iterable
+ from typing import ClassVar
+ 
+@@ -396,6 +397,19 @@
+         return self.model(input_ids, positions, hidden_states, inputs_embeds)
+ 
+     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
++        from ml5_spark import draft
++
++        if (
++            hasattr(self.lm_head, "_ml5_native")
++            and os.environ.get("VLLM_ML5_MTP_DRAFT_LMHEAD_BITS") == "2"
++            and draft.RESCORE_TOPK > 0
++            and getattr(self.lm_head, "bias", None) is None
++            and (native := self.lm_head._ml5_native()) is not None
++            and hasattr(native, "_bf12_csr_weight")
++            and (draft.MAX_ROWS <= 0 or len(hidden_states) <= draft.MAX_ROWS)
++            and self.logits_processor.soft_cap is None
++        ):
++            return draft.draft_logits(self.lm_head, hidden_states, self.logits_processor)
+         return self.logits_processor(self.lm_head, hidden_states)
+ 
+     def get_top_tokens(self, hidden_states: torch.Tensor) -> torch.Tensor:
+--- a/vllm/v1/worker/gpu/spec_decode/eagle/utils.py
++++ b/vllm/v1/worker/gpu/spec_decode/eagle/utils.py
+@@ -69,6 +69,10 @@
+     head = target_lm_head
+     if quantization is not None:
+         head = quantized_lm_head_copy(target_lm_head, quantization)
++        if hasattr(head, "_mtp_draft_lmhead"):
++            import weakref
++
++            head._ml5_native = weakref.ref(target_lm_head)
+     if draft_lm_head is not None:
+         del draft_model.lm_head
+     draft_model.lm_head = head
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -387,6 +387,10 @@
+         self.depth_controller: depth.DepthController | None = None
+         if depth.ENABLED and self.dynamic_sd_lookup is not None:
+             self.depth_controller = depth.DepthController(self.dynamic_sd_lookup[1:])
++            self.depth_controller.boundaries = depth.resolve_think_boundaries(
++                getattr(structured_output_manager, "tokenizer", None),
++                getattr(self.vllm_config.model_config, "model", None),
++            )
+ 
+         self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
+ 
+@@ -2905,6 +2909,13 @@
+                 num_accepted = max(len(generated_token_ids) - num_sampled, 0)
+                 if self.depth_controller is not None and not output_is_stale:
+                     self.depth_controller.observe(num_verified, num_accepted, req_id)
++                    if self.depth_controller.boundaries:
++                        for tid in generated_token_ids:
++                            if tid in self.depth_controller.boundaries:
++                                self.depth_controller.on_regime_shift(
++                                    req_id,
++                                    in_reasoning=self.depth_controller.boundaries[tid],
++                                )
+                 num_rejected = len(scheduled_spec_token_ids) - num_accepted
+                 # Rejections roll back num_computed_tokens (and, under async
+                 # scheduling, num_output_placeholders, which covers the spec

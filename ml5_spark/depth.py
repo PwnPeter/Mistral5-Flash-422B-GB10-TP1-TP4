@@ -16,6 +16,7 @@ VLLM_ML5_LANE_DEPTH=1        keep histories by active request and respect the sa
 VLLM_ML5_PACKED_VERIFY=1     check fewer drafts on weak lanes when the measured cost warrants it.
 VLLM_ML5_TP1_TRIALS=0       stay at one on TP1. With 1, trial two and conditionally three at C1.
 VLLM_ML5_DEPTH_EXPLORE=256   every so many steps, run each depth for a few steps in a row (0, the default, never).
+VLLM_ML5_DEPTH_HYSTERESIS=1  require a small switch margin when changing between two already-timed depths.
 
 Paged ranks sample only missing or stale prices, on separate clocks by concurrency.
 Resident ranks keep their two-draft floor. Only a single stream can calibrate the third draft at startup.
@@ -24,10 +25,12 @@ Standalone promotion requires a completed pair of timing windows and a 3% yield/
 
 from __future__ import annotations
 
+import json
 import os
 from collections import deque
 from collections.abc import Iterable
 from dataclasses import dataclass
+from pathlib import Path
 from statistics import median
 from time import perf_counter
 
@@ -36,6 +39,8 @@ DEPTH_COST = float(os.environ.get("VLLM_ML5_DEPTH_COST", "0.19"))
 LONG_COST = float(os.environ.get("VLLM_ML5_LONG_DEPTH_COST", "0"))
 LANES = os.environ.get("VLLM_ML5_LANE_DEPTH") == "1"
 PACKED = os.environ.get("VLLM_ML5_PACKED_VERIFY") == "1"
+HYSTERESIS = os.environ.get("VLLM_ML5_DEPTH_HYSTERESIS", "1") == "1"
+_HYSTERESIS_MARGIN = 1.015
 MIN_DEPTH = int(os.environ.get("VLLM_ML5_MIN_DEPTH", "1"))
 if MIN_DEPTH not in (1, 2):
     raise ValueError("VLLM_ML5_MIN_DEPTH must be 1 or 2")
@@ -56,6 +61,34 @@ def _disagree(samples: deque[float]) -> bool:
 def choices(most: int) -> range:
     """What a step may draft where vLLM's schedule has ``most``. Each of these needs its CUDA graphs."""
     return range(min(most, MIN_DEPTH), most + 1)
+
+
+def resolve_think_boundaries(tokenizer=None, model_path: str | Path | None = None) -> dict[int, bool]:
+    """Map `[THINK]`/`<think>` -> True and `[/THINK]`/`</think>` -> False."""
+    markers = {"[THINK]": True, "[/THINK]": False, "<think>": True, "</think>": False}
+    boundaries: dict[int, bool] = {}
+    if tokenizer is not None:
+        for label, token in zip(
+            getattr(tokenizer, "all_special_tokens", ()),
+            getattr(tokenizer, "all_special_ids", ()),
+        ):
+            if label in markers and isinstance(token, int):
+                boundaries[token] = markers[label]
+        if boundaries:
+            return boundaries
+    if model_path:
+        tekken = Path(model_path) / "tekken.json"
+        if tekken.is_file():
+            try:
+                data = json.loads(tekken.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return boundaries
+            for entry in data.get("special_tokens", ()):
+                label = entry.get("token_str")
+                rank = entry.get("rank")
+                if label in markers and isinstance(rank, int):
+                    boundaries[rank] = markers[label]
+    return boundaries
 
 
 @dataclass
@@ -106,7 +139,10 @@ class DepthController(_Acceptance):
         self.clocks: dict[int, int] = {}
         self.bursts: dict[int, tuple[int, int, int]] = {}
         self.attempted: dict[tuple[int, int], int] = {}
+        self._last_choice: dict[int, int] = {}
+        self._pending_choice: dict[int, tuple[int, int]] = {}
         self.steps = 0  # finished, for exploring; kept across batches like the prices
+        self.boundaries: dict[int, bool] = {}
         self.new_batch()
 
     def new_batch(self) -> None:
@@ -115,12 +151,54 @@ class DepthController(_Acceptance):
         self.lanes: dict[str, _Acceptance] = {}
         self.trim: set[str] = set()
         self.packed_seconds: dict[tuple[int, int, int], float] = {}
+        self._last_choice.clear()
+        self._pending_choice.clear()
         self._last = 0.0, None
 
     def observe(self, num_drafted: int, num_accepted: int, request: str | None = None) -> None:
         super().observe(num_drafted, num_accepted, _MEMORY)
         if request in self.lanes:
             self.lanes[request].observe(num_drafted, num_accepted, 12)
+
+    def on_regime_shift(self, request: str | None, *, in_reasoning: bool) -> None:
+        """Fast regime adaptation across `[THINK]` / `[/THINK]` boundaries.
+
+        Blends acceptance halfway toward the new regime prior and clears hysteresis
+        locks so depth adapts in a few steps without hard-clamping easy reasoning.
+        """
+        target_first, target_again = (0.70, 0.54) if in_reasoning else (0.78, 0.64)
+        self.first = 0.5 * (self.first + target_first)
+        self.again = 0.5 * (self.again + target_again)
+        self.third = None
+        if request is not None and request in self.lanes:
+            lane = self.lanes[request]
+            lane.first = 0.5 * (lane.first + target_first)
+            lane.again = 0.5 * (lane.again + target_again)
+            lane.third = None
+        self._last_choice.clear()
+        self._pending_choice.clear()
+
+    def _apply_hysteresis(self, requests: int, scores: dict[int, float], best: int) -> int:
+        prev = self._last_choice.get(requests)
+        if (
+            HYSTERESIS
+            and prev is not None
+            and prev != best
+            and prev in scores
+            and (requests, prev) in self.seconds
+            and (requests, best) in self.seconds
+            and scores[best] <= _HYSTERESIS_MARGIN * scores[prev]
+        ):
+            cand, streak = self._pending_choice.get(requests, (best, 0))
+            if cand == best and streak >= 1:
+                self._pending_choice.pop(requests, None)
+                self._last_choice[requests] = best
+                return best
+            self._pending_choice[requests] = (best, 1)
+            return prev
+        self._pending_choice.pop(requests, None)
+        self._last_choice[requests] = best
+        return best
 
     def finished(self, tokens: list[int], packed_depth: int = 0, *, long_context: bool = False) -> None:
         """A step with so many tokens for each request is done. If it and the one before only decoded, it has taken the
@@ -287,7 +365,9 @@ class DepthController(_Acceptance):
             return exploring
         if requests == 1 and (probe := self._resident_probe(depths, requests)) is not None:
             return probe
-        return max(depths, key=lambda k: self.tokens_per_step(k) / self.relative_time(k, requests))
+        scores = {k: self.tokens_per_step(k) / self.relative_time(k, requests) for k in depths}
+        best = max(depths, key=scores.__getitem__)
+        return self._apply_hysteresis(requests, scores, best)
 
     def plan(self, limit: int, scheduled: dict[str, int], remaining: dict[str, int] | None = None) -> int:
         """Plan the next proposals from completed observations, without inspecting any proposal."""
@@ -322,7 +402,8 @@ class DepthController(_Acceptance):
         if n == 1 and (probe := self._resident_probe(depths, n)) is not None:
             return probe
         yields = {k: sum(lane.tokens_per_step(k) for lane in self.lanes.values()) for k in depths}
-        best = max(depths, key=lambda k: yields[k] / self.relative_time(k, n))
+        scores = {k: yields[k] / self.relative_time(k, n) for k in depths}
+        best = self._apply_hysteresis(n, scores, max(depths, key=scores.__getitem__))
         # A mixed batch uses token-keyed graphs. Require a timed uniform baseline first.
         full = self.seconds.get((n, best))
         floor = depths.start
@@ -339,6 +420,20 @@ class DepthController(_Acceptance):
                 if (yields[2] - sum(lost[key] for key in weak)) * full > yields[1] * price:
                     self.trim = weak
                     return 2
+        # On resident TP4 C4, allow a mixed 14-row batch (2 strong lanes at 3, 2 weak at 2)
+        # to challenge uniform 12-row k=2 once both (4, 2) and (4, 3) have measured prices.
+        if (not self.paged and PACKED and n == 4 and best == floor == 2
+                and limit == 3 and full and (4, 3) in self.seconds):
+            lost = {key: lane.tokens_per_step(3) - lane.tokens_per_step(2) for key, lane in self.lanes.items()}
+            weak = {key for key, gain in lost.items() if gain < self.cost}
+            if 2 <= len(weak) < n:
+                weak = set(sorted(weak, key=lambda key: (lost[key], key))[:2])
+                marginal = 1 - self.relative_time(2, n) / self.relative_time(3, n)
+                estimated = self.seconds[4, 3] * (1 - 0.5 * marginal * len(weak) / n)
+                price = self.packed_seconds.get((4, 3, len(weak)), estimated)
+                if (yields[3] - sum(lost[key] for key in weak)) * full > yields[2] * price:
+                    self.trim = weak
+                    return 3
         if PACKED and n >= 3 and full and best > floor:
             lost = {key: lane.tokens_per_step(best) - lane.tokens_per_step(floor) for key, lane in self.lanes.items()}
             # With a two-draft floor only 14/16 or 10/12 avoids padding without sacrificing a third lane.

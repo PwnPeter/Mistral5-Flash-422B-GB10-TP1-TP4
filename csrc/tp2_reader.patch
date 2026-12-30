@@ -1,20 +1,19 @@
 --- a/ml5_pager.c
 +++ b/ml5_pager_tp2.c
-@@ -96,4 +96,6 @@
+@@ -98,4 +98,6 @@
    double decode[ML5_EXPERTS];  // prompt traffic alone cannot enter the protected set
    uint32_t previous[ML5_EXPERTS / 32];  // one decode step of recency, independent of the persisted profile
 +  uint32_t recent[4][ML5_EXPERTS / 32];
 +  unsigned head;
    int32_t slot_of[ML5_EXPERTS];  // or -1
    int32_t expert_in[ML5_EXPERTS];
-@@ -976,4 +978,6 @@
- }
+@@ -994,4 +996,5 @@
  
+ #include "prestage.h"
 +#include "tp2_recency.h"
-+
+ 
  static void answer(struct ml5_pager* p, uint32_t number) {
-   struct ml5_mailbox* m = p->mailbox;
-@@ -985,11 +989,13 @@
+@@ -1005,11 +1008,13 @@
    pthread_mutex_lock(&p->scores);
    age(l, 1);
 -  for (int e = 0; e < ML5_EXPERTS; ++e) {
@@ -35,8 +34,8 @@
 +    }
    }
    pthread_mutex_unlock(&p->scores);
-@@ -1009,16 +1015,13 @@
-     dispatch(p, start, spread, 1);
+@@ -1035,16 +1040,13 @@
+     else pthread_mutex_unlock(&p->lock);
    }
 -  // A stale frequency profile can cycle the same few cold slots
 -  // between alternating routes. Keep one previous short step through
@@ -51,20 +50,20 @@
 +  else keep_fills(l, p->slots, wanted, uses, missing, n, keep);
    for (uint32_t i = 0; i < n; ++i) {
      const int slot = cheapest_slot(p, l, keep);  // at most one slot per requested route
--    m->fill[i] = (struct ml5_fill){missing[i], place(p, l, missing[i], slot, ML5_SLRU_REF_BIT), (uint32_t)slot, i % depth};
+-    m->fill[i] = (struct ml5_fill){missing[i], place(p, l, missing[i], slot, ML5_SLRU_REF_BIT), (uint32_t)slot, buffer[i]};
 +    const uint32_t old = place(p, l, missing[i], slot, ML5_SLRU_REF_BIT);
 +    if (p->rings && old < ML5_EXPERTS)
 +      for (int j = 0; j < 4; ++j) l->recent[j][old / 32] &= ~(1u << (old % 32));
-+    m->fill[i] = (struct ml5_fill){missing[i], old, (uint32_t)slot, i % depth};
++    m->fill[i] = (struct ml5_fill){missing[i], old, (uint32_t)slot, buffer[i]};
    }
    atomic_fetch_add(&p->uses[0], uses);
-@@ -1381,4 +1384,9 @@
+@@ -1411,4 +1413,9 @@
+     experts[n] = best, slots[n++] = slot;
      fresh[best / 32] |= 1u << best % 32;
-   }
++  }
 +  // A scan or prompt promotion invalidates the ephemeral route history.
 +  if (bulk || n) {
 +    memset(l->previous, 0, sizeof l->previous);
 +    memset(l->recent, 0, sizeof l->recent);
-+  }
+   }
    atomic_fetch_add(&p->uses[1], used);
-   atomic_fetch_add(&p->misses[1], missed);

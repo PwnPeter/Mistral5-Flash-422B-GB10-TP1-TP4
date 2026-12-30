@@ -60,6 +60,13 @@ inline uint32_t __ballot_sync(uint32_t, bool vote) {
 inline int __popc(uint32_t x) { return std::popcount(x); }
 inline uint32_t atomicAdd(uint32_t* p, uint32_t v) { return std::atomic_ref(*p).fetch_add(v); }
 inline uint32_t atomicOr(uint32_t* p, uint32_t v) { return std::atomic_ref(*p).fetch_or(v); }
+inline uint32_t atomicMax(uint32_t* p, uint32_t v) {
+  uint32_t old = std::atomic_ref(*p).load();
+  while (old < v && !std::atomic_ref(*p).compare_exchange_weak(old, v)) {
+  }
+  return old;
+}
+inline int __clz(uint32_t x) { return std::countl_zero(x); }
 inline void __threadfence() { std::atomic_thread_fence(std::memory_order_seq_cst); }
 inline void __threadfence_system() { __threadfence(); }
 inline void cudaGridDependencySynchronize() {}

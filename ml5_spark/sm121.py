@@ -4,6 +4,8 @@
 VLLM_ML5_SM121_WIDE=1        run the fused wide-residual write + read + RMSNorm there.
 VLLM_ML5_L2_PREFETCH_MB=8    per all-reduce of the trunk, MB of the next weights to pull into L2 (0: off).
 VLLM_ML5_L2_PREFETCH_PACE_NS=200   time between two 64 KiB prefetch requests.
+VLLM_ML5_COPY_SUFFIX=16      when at least this many of a request's last tokens occur earlier in it, draft
+                             what followed them there instead of what the MTP layer drafted (0: off).
 ML5_SM121_LIB                the library, by default the one built next to this file.
 """
 
@@ -21,6 +23,7 @@ WIDE = os.environ.get("VLLM_ML5_SM121_WIDE", "0") == "1"
 FUSE_ROCE = WIDE and os.environ.get("VLLM_ML5_FUSE_ROCE", "0") == "1"
 PREFETCH_BYTES = int(float(os.environ.get("VLLM_ML5_L2_PREFETCH_MB", "0")) * 1e6)
 PREFETCH_PACE_NS = int(os.environ.get("VLLM_ML5_L2_PREFETCH_PACE_NS", "200"))
+COPY_SUFFIX = int(os.environ.get("VLLM_ML5_COPY_SUFFIX", "0"))
 
 _STREAMS = 3
 _LANES = 8  # BF16 values per 128-bit pack
@@ -66,6 +69,15 @@ class WideArgs(ctypes.Structure):
     ]
 
 
+class SuffixArgs(ctypes.Structure):
+    _fields_ = [
+        (name, ctypes.c_void_p)
+        for name in ("history", "length", "temperature", "logit_row", "slot", "sampled", "drafts", "logits")
+    ] + [("history_stride", ctypes.c_longlong)] + [
+        (name, ctypes.c_int) for name in ("depth", "vocab", "minimum", "logit_bytes")
+    ]  # fmt: skip
+
+
 @cache
 def library() -> ctypes.CDLL:
     """The kernels. torch is imported first, so both use its libcudart."""
@@ -73,7 +85,11 @@ def library() -> ctypes.CDLL:
     lib.ml5_error_string.restype = ctypes.c_char_p
     lib.ml5_l2_prefetch.argtypes = [ctypes.c_void_p, ctypes.POINTER(PrefetchArgs)]
     lib.ml5_wide_write_read_rms_norm.argtypes = [ctypes.c_void_p, ctypes.POINTER(WideArgs), ctypes.c_int]
-    if lib.ml5_abi() != ctypes.sizeof(WideArgs) << 16 | ctypes.sizeof(PrefetchArgs):
+    lib.ml5_copy_suffix.argtypes = [ctypes.c_void_p, ctypes.POINTER(SuffixArgs), ctypes.c_int]
+    lib.ml5_draft_rescore.argtypes = (
+        [ctypes.c_void_p] * 6 + [ctypes.c_uint64] * 2 + [ctypes.c_int] * 4 + [ctypes.c_void_p]
+    )
+    if lib.ml5_abi() != ctypes.sizeof(WideArgs) << 20 | ctypes.sizeof(SuffixArgs) << 10 | ctypes.sizeof(PrefetchArgs):
         raise RuntimeError("libml5_sm121.so and ml5_spark/sm121.py disagree on the argument layout")
     return lib
 
@@ -140,9 +156,9 @@ def can_fuse(comm, update: torch.Tensor) -> bool:
 
     rt = comm._runtime
     return (
-        # A three-peer clique and a relayed chain both expose two final
-        # flag lanes per peer. Sparknet's proxy owns the physical routes.
-        (rt.topology, rt.world_size) in (("direct", 3), ("chain3", 3), ("ring4", 4))
+        # A two-peer direct pair, three-peer clique and relayed chain all expose two
+        # final flag lanes per peer. Sparknet's proxy owns the physical routes.
+        (rt.topology, rt.world_size) in (("direct", 2), ("direct", 3), ("chain3", 3), ("ring4", 4))
         and 0 <= rt.rank < rt.world_size
         and update.nbytes <= rt._slot_bytes
         and (rt.stripe_count, rt._layout.slots, rt._layout.flag_stride) == (2, 2, 128)
@@ -199,3 +215,27 @@ def plan_prefetch(weights: Iterable[torch.Tensor], budget: int = PREFETCH_BYTES)
 
 def launch_prefetch(stream: int, args: PrefetchArgs) -> None:
     _check(library().ml5_l2_prefetch(stream, ctypes.byref(args)))
+
+
+def copy_suffix(
+    stream: int,
+    minimum: int,
+    drafts: torch.Tensor,
+    slots: torch.Tensor,
+    sampled: torch.Tensor,
+    history: torch.Tensor,
+    length: torch.Tensor,
+    temperature: torch.Tensor,
+    logits: torch.Tensor | None = None,
+    logit_rows: torch.Tensor | None = None,
+) -> None:
+    """Overwrite ``drafts`` [rows, depth] where a request repeats itself, and for a request that samples
+    also the draft ``logits`` its verifier reads. ``history`` and what follows it are indexed by slot."""
+    args = SuffixArgs(minimum=minimum, depth=drafts.shape[1], vocab=2**31 - 1, history_stride=history.stride(0))
+    args.history, args.length, args.temperature = history.data_ptr(), length.data_ptr(), temperature.data_ptr()
+    args.slot, args.sampled, args.drafts = slots.data_ptr(), sampled.data_ptr(), drafts.data_ptr()
+    if logits is not None and logits.dtype in (torch.bfloat16, torch.float32) and logits.shape[2] % _LANES == 0:
+        args.logits, args.vocab, args.logit_bytes = logits.data_ptr(), logits.shape[2], logits.element_size()
+        if logit_rows is not None:
+            args.logit_row = logit_rows.data_ptr()
+    _check(library().ml5_copy_suffix(stream, ctypes.byref(args), drafts.shape[0]))

@@ -41,7 +41,8 @@ total=0 failed=0
 for i in "${!files[@]}"; do
   log=$logs/$(basename "${files[$i]}") verdict=passed
   wait "${pids[$i]}" || verdict=FAILED
-  count=$(sed -nE 's/^Ran ([0-9]+) tests? in .*/\1/p' "$log")
+  # A failed sub-suite can print its own "Ran" line in the traceback.
+  count=$(sed -nE 's/^Ran ([0-9]+) tests? in .*/\1/p' "$log" | tail -n 1)
   # A file that crashes, runs nothing or skips something has not passed.
   if [ "$verdict" = FAILED ] || [ "${count:-0}" -eq 0 ] || grep -q "skipped=" "$log"; then
     failed=$((failed + 1)) verdict=FAILED

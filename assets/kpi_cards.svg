@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" version="1.1" width="880" height="154" viewBox="0 0 880 154">
-  <title>Prompt 25K (TP4): 3,922 tok/s &#183; Decode (1 user, TP4): 66.1 tok/s &#183; Decode (4 users, TP4): 132.7 tok/s &#183; 100K Context (TP4): 44.87 s</title>
+  <title>Prompt 25K (TP4): 3,953 tok/s &#183; Decode (1 user, TP4): 73.9 tok/s &#183; Decode (4 users, TP4): 139.5 tok/s &#183; 100K Context (TP4): 44.52 s</title>
   <g fill="#161b22" stroke="#30363d" stroke-width="1">
     <rect x="0.5" y="6.5" width="207" height="141" rx="12"/>
     <rect x="224.5" y="6.5" width="207" height="141" rx="12"/>
@@ -14,21 +14,21 @@
       <text x="692" y="34">100K Context (TP4)</text>
     </g>
     <g font-size="32" font-weight="700" fill="#f0f6fc">
-      <text x="20" y="76">3,922<tspan dx="6" font-size="14" font-weight="500" fill="#8b949e">tok/s</tspan></text>
-      <text x="244" y="76">66.1<tspan dx="6" font-size="14" font-weight="500" fill="#8b949e">tok/s</tspan></text>
-      <text x="468" y="76">132.7<tspan dx="6" font-size="14" font-weight="500" fill="#8b949e">tok/s</tspan></text>
-      <text x="692" y="76">44.87<tspan dx="6" font-size="14" font-weight="500" fill="#8b949e">s</tspan></text>
+      <text x="20" y="76">3,953<tspan dx="6" font-size="14" font-weight="500" fill="#8b949e">tok/s</tspan></text>
+      <text x="244" y="76">73.9<tspan dx="6" font-size="14" font-weight="500" fill="#8b949e">tok/s</tspan></text>
+      <text x="468" y="76">139.5<tspan dx="6" font-size="14" font-weight="500" fill="#8b949e">tok/s</tspan></text>
+      <text x="692" y="76">44.52<tspan dx="6" font-size="14" font-weight="500" fill="#8b949e">s</tspan></text>
     </g>
     <g font-size="11.5" font-weight="500" fill="#3fb950">
-      <text x="20" y="108">TP3: 3,099 &#183; TP2: 1,779</text>
-      <text x="244" y="108">TP3: 48.3 &#183; TP2: 23.0</text>
-      <text x="468" y="108">TP3: 99.3 &#183; TP2: 42.8</text>
-      <text x="692" y="108">TP3: 58.88 s &#183; PASS</text>
+      <text x="20" y="108">TP3: 3,074 &#183; TP2: 1,880</text>
+      <text x="244" y="108">TP3: 49.6 &#183; TP2: 26.1</text>
+      <text x="468" y="108">TP3: 108.2 &#183; TP2: 43.6</text>
+      <text x="692" y="108">TP3: 57.35 s &#183; PASS</text>
     </g>
     <g font-size="11.5" font-weight="500" fill="#8b949e">
-      <text x="20" y="128">100% cold KV &#183; 6.79 s</text>
-      <text x="244" y="128">Peak 69.0 &#183; TP3 +6.4%</text>
-      <text x="468" y="128">Peak 142.3 &#183; TP2 +7.8%</text>
+      <text x="20" y="128">100% cold KV &#183; 6.73 s</text>
+      <text x="244" y="128">Peak 75.5 &#183; +11.8%</text>
+      <text x="468" y="128">Peak 151.6 &#183; TP3 +9.0%</text>
       <text x="692" y="128">100% native &#183; Vision ON</text>
     </g>
   </g>

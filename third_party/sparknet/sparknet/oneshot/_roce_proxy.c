@@ -1361,17 +1361,125 @@ static int post_peer(roce_ctx_t *c, uint32_t seq, uint32_t nbytes,
 
 // Open chain (mode 3). The ends, ranks 0 and 2, are cabled to rank 1 only, which forwards what
 // they have for each other. An end sends each lane in one post: the part to forward first, a
-// progress word, the rest, the flag. In a broadcast both parts are halves of the same stripe;
-// below CHAIN_SPLIT_BYTES the stripe goes whole, and its flag is what rank 1 waits for too. In
-// an exchange the first part is the far end's block, kept in the end's own slot at rank 1 behind
-// the block meant for rank 1 (post_op checked that a slot holds `world` blocks).
+// progress word, the rest, the flag. In a broadcast, below CHAIN_SPLIT_BYTES the stripe goes
+// whole; between CHAIN_SPLIT_BYTES and CHAIN_QUAD_BYTES it splits into two halves; from
+// CHAIN_QUAD_BYTES up it chains four quarters with three inline progress words in one
+// ibv_post_send (one doorbell, one CQE) so rank 1 begins hop 2 after the first quarter lands.
+// In an exchange the first part is the far end's block, kept in the end's own slot at rank 1
+// behind the block meant for rank 1 (post_op checked that a slot holds `world` blocks).
 //
-// Rank 1 puts its own payload on both cables before it forwards, so the first half of a stripe
-// arrives before that is sent (from ~110 KiB up) and the second cable is never idle.
-#define CHAIN_SPLIT_BYTES 16384u
+// Rank 1 puts its own payload on both cables before it forwards, so the first chunk of a stripe
+// arrives while that is sent and the second cable is never idle.
+#define CHAIN_SPLIT_BYTES 8192u
+#define CHAIN_QUAD_BYTES 65536u
 
 static int chain_split(uint32_t nbytes, int single_lane) {
     return !single_lane && nbytes >= CHAIN_SPLIT_BYTES;
+}
+
+static int chain_quad(uint32_t nbytes, int single_lane) {
+    return !single_lane && nbytes >= CHAIN_QUAD_BYTES;
+}
+
+static int post_chain_quad(roce_ctx_t *c, uint32_t seq, int origin, int p,
+                           uint8_t *send, int lane, uint32_t off, uint32_t packs) {
+    uint32_t slot = seq & 1u;
+    uint32_t seq_copy = seq;
+    uint64_t prog_vals[3] = {
+        ((uint64_t)seq << 32) | 1ull,
+        ((uint64_t)seq << 32) | 2ull,
+        ((uint64_t)seq << 32) | 3ull,
+    };
+    uint32_t bounds[5] = {
+        0u,
+        (packs / 4u) * 16u,
+        (packs / 2u) * 16u,
+        ((packs * 3u) / 4u) * 16u,
+        packs * 16u,
+    };
+    int h = c->route_hca[p][lane];
+    roce_hca_t *hca = &c->hca[h];
+    // Eight work requests chained in one ibv_post_send (1 doorbell, 1 CQE).
+    while (hca->outstanding[p] >= ROCE_SEND_DEPTH / 16) {
+        if (drain_cq(c, h) != 0) return -1;
+        if (!atomic_load_explicit(&c->running, memory_order_relaxed)) {
+            snprintf(c->err, sizeof(c->err),
+                     "RoCE proxy stopped with %u writes outstanding to rank %d",
+                     hca->outstanding[p], p);
+            return -1;
+        }
+    }
+    uint64_t remote = c->peer_addr[p];
+    uint32_t rkey = c->peer_rkey[lane][p];
+    uint64_t recv_base = remote + c->recv_off +
+        ((uint64_t)origin * ROCE_SLOTS + slot) * c->slot_bytes;
+    uint64_t flag_base = remote + c->flag_off +
+        (((uint64_t)origin * ROCE_SLOTS + slot) * (uint64_t)flag_lanes(c) +
+         (uint64_t)lane) * ROCE_FLAG_STRIDE;
+
+    struct ibv_sge sge[8];
+    struct ibv_send_wr wr[8];
+    memset(wr, 0, sizeof(wr));
+    int n = 0;
+
+    for (int q = 0; q < 4; q++) {
+        uint32_t c_off = off + bounds[q];
+        uint32_t c_len = bounds[q + 1] - bounds[q];
+        if (c_len != 0u) {
+            sge[n] = (struct ibv_sge){
+                .addr = (uint64_t)(uintptr_t)(send + c_off),
+                .length = c_len,
+                .lkey = hca->mr->lkey,
+            };
+            wr[n].wr_id = (uint64_t)p;
+            wr[n].sg_list = &sge[n];
+            wr[n].num_sge = 1;
+            wr[n].opcode = IBV_WR_RDMA_WRITE;
+            if (c_len <= hca->max_inline_data) wr[n].send_flags = IBV_SEND_INLINE;
+            wr[n].wr.rdma.remote_addr = recv_base + c_off;
+            wr[n].wr.rdma.rkey = rkey;
+            n++;
+        }
+        if (q < 3) {
+            sge[n] = (struct ibv_sge){
+                .addr = (uint64_t)(uintptr_t)&prog_vals[q],
+                .length = sizeof(prog_vals[q]),
+                .lkey = 0,
+            };
+            wr[n].wr_id = (uint64_t)p;
+            wr[n].sg_list = &sge[n];
+            wr[n].num_sge = 1;
+            wr[n].opcode = IBV_WR_RDMA_WRITE;
+            wr[n].send_flags = IBV_SEND_INLINE;
+            wr[n].wr.rdma.remote_addr = flag_base + 64u;
+            wr[n].wr.rdma.rkey = rkey;
+            n++;
+        }
+    }
+    sge[n] = (struct ibv_sge){
+        .addr = (uint64_t)(uintptr_t)&seq_copy,
+        .length = sizeof(seq_copy),
+        .lkey = 0,
+    };
+    wr[n].wr_id = (uint64_t)p;
+    wr[n].sg_list = &sge[n];
+    wr[n].num_sge = 1;
+    wr[n].opcode = IBV_WR_RDMA_WRITE;
+    wr[n].send_flags = IBV_SEND_SIGNALED | IBV_SEND_INLINE;
+    wr[n].wr.rdma.remote_addr = flag_base;
+    wr[n].wr.rdma.rkey = rkey;
+    n++;
+
+    for (int i = 0; i < n - 1; i++) wr[i].next = &wr[i + 1];
+    struct ibv_send_wr *bad = NULL;
+    int rc = ibv_post_send(hca->qp[p], &wr[0], &bad);
+    if (rc != 0) {
+        set_err(c, "ibv_post_send(chain_quad)", rc);
+        return -1;
+    }
+    hca->outstanding[p] += 1;
+    hca->bytes_posted += (uint64_t)packs * 16u;
+    return 0;
 }
 
 static int post_chain_end(roce_ctx_t *c, uint32_t seq, uint32_t nbytes, uint8_t *send,
@@ -1386,6 +1494,8 @@ static int post_chain_end(roce_ctx_t *c, uint32_t seq, uint32_t nbytes, uint8_t 
             uint8_t *far = send + (size_t)(2 - c->rank) * nbytes;
             rc = post_split_half(c, seq, c->rank, c->rank, 1, far - nbytes, lane,
                                  (uint64_t)nbytes + off, len, lane, send + nbytes, off, len, lane);
+        } else if (chain_quad(nbytes, single_lane)) {
+            rc = post_chain_quad(c, seq, c->rank, 1, send, lane, off, packs);
         } else if (chain_split(nbytes, single_lane)) {
             rc = post_split_half(c, seq, c->rank, c->rank, 1, send, lane, off, half, lane,
                                  send, off + half, len - half, lane);
@@ -1398,7 +1508,7 @@ static int post_chain_end(roce_ctx_t *c, uint32_t seq, uint32_t nbytes, uint8_t 
 }
 
 // Forward what has arrived of one lane from `origin`: 1 when the lane is complete, 0 when more
-// has to come, -1 on an error. `*forwarded` records that the first half has gone.
+// has to come, -1 on an error. `*forwarded` records how many prefix chunks have gone.
 static int forward_chain_lane(roce_ctx_t *c, uint32_t seq, uint32_t nbytes, int exchange,
                               int single_lane, int origin, int lane, uint32_t *forwarded) {
     size_t slot = (size_t)origin * ROCE_SLOTS + (seq & 1u);
@@ -1408,17 +1518,53 @@ static int forward_chain_lane(roce_ctx_t *c, uint32_t seq, uint32_t nbytes, int 
     uint32_t offset, packs;
     stripe_range(nbytes, single_lane ? 1 : c->n_stripes, lane, &offset, &packs);
     uint32_t off = offset * 16u, len = packs * 16u, half = packs / 2u * 16u;
-    int split = !exchange && chain_split(nbytes, single_lane);
+    int quad = !exchange && chain_quad(nbytes, single_lane);
+    int split = !exchange && !quad && chain_split(nbytes, single_lane);
 
-    // A progress word is the sequence and, below it, a 1: one never written matches no sequence.
+    // A progress word is the sequence and, below it, the arrived chunk count (1..3).
     uint32_t flag = exchange ? 0u : __atomic_load_n((uint32_t *)line, __ATOMIC_ACQUIRE);
-    uint64_t progress = exchange || split ? __atomic_load_n((uint64_t *)(line + 64u), __ATOMIC_ACQUIRE) : 0u;
+    uint64_t progress = (exchange || split || quad) ? __atomic_load_n((uint64_t *)(line + 64u), __ATOMIC_ACQUIRE) : 0u;
+    uint32_t pseq = (uint32_t)(progress >> 32);
+    uint32_t pavail = (uint32_t)progress;
     int first_part = progress == ((uint64_t)seq << 32 | 1u);
     int whole = exchange ? first_part : flag == seq;
-    uint32_t observed = exchange ? (uint32_t)(progress >> 32) : flag;
-    if (!whole && (int32_t)(observed - seq) > 0 && (!exchange || progress != 0u)) {
-        snprintf(c->err, sizeof(c->err), "relay slot overwritten: rank %d seq %u saw %u", origin, seq, observed);
+    uint32_t observed = exchange ? pseq : flag;
+    if (!whole && (((int32_t)(observed - seq) > 0 && (!exchange || progress != 0u)) ||
+                   (!exchange && progress != 0u && (int32_t)(pseq - seq) > 0))) {
+        snprintf(c->err, sizeof(c->err), "relay slot overwritten: rank %d seq %u saw %u",
+                 origin, seq, (!exchange && progress != 0u && (int32_t)(pseq - seq) > 0) ? pseq : observed);
         return -1;
+    }
+    if (quad) {
+        if (!whole && pseq == seq && pavail > 3u) {
+            snprintf(c->err, sizeof(c->err), "chain3 quad progress out of range: %u > 3", pavail);
+            return -1;
+        }
+        uint32_t want = whole ? 4u : (pseq == seq ? pavail : 0u);
+        if (want <= *forwarded) return 0;
+#if defined(__aarch64__)
+        __asm__ volatile("dmb oshld" ::: "memory");
+#elif defined(__x86_64__)
+        __asm__ volatile("lfence" ::: "memory");
+#else
+        __sync_synchronize();
+#endif
+        uint32_t bounds[5] = {
+            0u,
+            (packs / 4u) * 16u,
+            (packs / 2u) * 16u,
+            ((packs * 3u) / 4u) * 16u,
+            len,
+        };
+        uint32_t start = bounds[*forwarded];
+        uint32_t end = bounds[want];
+        *forwarded = want;
+        if (!whole) {
+            return post_fragment_data_only(c, seq, origin, 2 - origin, received, lane,
+                                           off + start, end - start);
+        }
+        return post_fragment(c, seq, origin, 2 - origin, received, lane,
+                             off + start, end - start, lane) != 0 ? -1 : 1;
     }
     if (!whole && !(split && first_part && !*forwarded)) return 0;
     // Match rdma-core's device-to-CPU barrier, as in the ring's relay.

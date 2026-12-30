@@ -455,7 +455,12 @@ def prepare(models, group):
             native_need = sum(len(classes[n, k]) * (n * k * 33 // 32)
                               for _, n, k, _, choices in mixed if -1 in choices)
         else:
-            mixed.sort(key=lambda plan: -plan[0])
+            # Paged TP2 runs release-only Strands (ML5_STRANDS_MIB=0): commit all-M
+            # winners that strictly free UMA RAM and skip mixed plain-retained copies.
+            if group.world_size == 2 and os.environ.get("ML5_EXPERT_STORE"):
+                mixed.clear()
+            else:
+                mixed.sort(key=lambda plan: -plan[0])
         while mixed:
             credit = max(0, budget + saved - reserve)
             if resident:

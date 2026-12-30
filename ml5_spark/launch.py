@@ -150,12 +150,14 @@ ENVIRONMENT = {
     "OMP_NUM_THREADS": "1", "MALLOC_ARENA_MAX": "2",
     # Only dense projections change format. Routed experts retain the checkpoint MXFP4 planes.
     **TRUNK, "VLLM_ML5_LATENT_UP_SHARD": "1",
-    "VLLM_ML5_LM_HEAD_BF12": "1", "VLLM_ML5_MTP_DRAFT_LMHEAD_BITS": "2", "VLLM_ML5_MTP_DRAFT_LMHEAD_MAX_M": "2",
-    "VLLM_ML5_GDP_FUSED_DECODE": "1", "VLLM_ML5_GDP_B12X_PREFILL": "1", "VLLM_ML5_OVERLAP_SHARED_EXPERTS": "1",
+    "VLLM_ML5_LM_HEAD_BF12": "1", "VLLM_ML5_MTP_DRAFT_LMHEAD_BITS": "2",
+    "VLLM_ML5_MTP_DRAFT_LMHEAD_MAX_M": "16", "VLLM_ML5_DRAFT_RESCORE_TOPK": "32",
+    "VLLM_ML5_GDP_FUSED_DECODE": "1", "VLLM_ML5_GDP_FUSED_DECODE_PREP": "1",
+    "VLLM_ML5_GDP_B12X_PREFILL": "1", "VLLM_ML5_OVERLAP_SHARED_EXPERTS": "1",
     "VLLM_ML5_SPARSE_MQA_WARMUP": "1", "VLLM_ML5_SKIP_PLAIN_CHAT_GRAMMAR": "1", "VLLM_HUMMING_BATCH_INVARIANT": "1",
     # Ours.
     "VLLM_ML5_SM121_WIDE": "1", "VLLM_ML5_L2_PREFETCH_MB": "8", "VLLM_ML5_OVERLAP_SHORTCUT": "1", "VLLM_ML5_B12X_INDEX": "1",
-    "VLLM_ML5_ADAPTIVE_DEPTH": "1",
+    "VLLM_ML5_ADAPTIVE_DEPTH": "1", "VLLM_ML5_DEPTH_HYSTERESIS": "1", "VLLM_ML5_COPY_SUFFIX": "16",
     # While a prompt is cut in two, vLLM keeps DeepGEMM's kernels off 20 of the 48 SMs. No kernel here would use them.
     "VLLM_DBO_COMM_SMS": "0",
     "ML5_SNAPSHOT_DIR": f"/model/{SNAPSHOTS}",
@@ -163,9 +165,11 @@ ENVIRONMENT = {
 # --reference: the trunk in the checkpoint's BF16, its MXFP4 experts in vLLM's own kernels, and nothing of ring-s8's or
 # ours that could change a bit. For comparing answers with, not for speed.
 REFERENCE = BF16 | dict.fromkeys((
-    "VLLM_ML5_LATENT_UP_SHARD", "VLLM_ML5_LM_HEAD_BF12", "VLLM_ML5_GDP_FUSED_DECODE", "VLLM_ML5_GDP_B12X_PREFILL",
+    "VLLM_ML5_LATENT_UP_SHARD", "VLLM_ML5_LM_HEAD_BF12", "VLLM_ML5_DRAFT_RESCORE_TOPK",
+    "VLLM_ML5_COPY_SUFFIX", "VLLM_ML5_DEPTH_HYSTERESIS", "VLLM_ML5_GDP_FUSED_DECODE",
+    "VLLM_ML5_GDP_FUSED_DECODE_PREP", "VLLM_ML5_GDP_B12X_PREFILL",
     "VLLM_ML5_OVERLAP_SHARED_EXPERTS", "VLLM_ML5_SM121_WIDE", "VLLM_ML5_L2_PREFETCH_MB", "VLLM_ML5_OVERLAP_SHORTCUT",
-    "VLLM_ML5_B12X_INDEX", "VLLM_ML5_ADAPTIVE_DEPTH",
+    "VLLM_ML5_B12X_INDEX", "VLLM_ML5_ADAPTIVE_DEPTH", "ML5_PAGER_PRESTAGE",
 ), "0")
 SECRET = re.compile("KEY|TOKEN|SECRET|PASSWORD", re.I)
 
@@ -272,6 +276,17 @@ def node_environment(nodes, node, *, reference=False, kv_gib=None, paged_tp3=Fal
         environment = topology.node_environment(layout, layout["nodes"][node["rank"]], transport=transport, base=profiles.environment(profile))
     if is_chain(nodes):
         environment |= {"NET_SIRCL_TOPOLOGY": SIRCL_TOPOLOGY, "NET_SIRCL_OOB_ADDR": node["management_ip"]}
+    if len(nodes) == 2 and not reference:
+        # TP2 consolidation: enable fused direct-2 RoCE+wide-residual+mixer,
+        # lossless BF12 router/indexer/decay projections, and release-only
+        # Strands (zero extra RAM; net frees ~300-500 MiB UMA per rank).
+        environment |= {
+            "VLLM_ML5_FUSE_ROCE": "1",
+            "VLLM_ML5_FUSE_MIXER": "1",
+            "VLLM_ML5_BF12_PROJECTIONS": "1",
+            "VLLM_ML5_STRANDS": "1",
+            "ML5_STRANDS_MIB": "0",
+        }
     if len(nodes) >= 3 and not reference and not paged_tp3:
         packed = "1" if len(nodes) == 4 else "0"
         extra_kv = max(0, (kv_gib or 0) - KV_GIB[len(nodes)])

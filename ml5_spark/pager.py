@@ -7,7 +7,8 @@ expert numbers, and -1, which they skip, for experts that are not there. So a la
 
   up to 12 tokens     its resident experts, while a host thread reads the missing ones into slots of
   (a decode step)     experts that are less used, and then those. No Python runs in between, so it all fits
-                      in a CUDA graph. See ml5_pager.c and ml5_pager.cu.
+                      in a CUDA graph. See ml5_pager.c and ml5_pager.cu. On two Sparks each layer also says what
+                      the next one will probably need, which the drive reads while it would idle: prestage.h.
   more (a prefill)    resident experts, then only routed misses, in file order, in shared waves.
                       While the GPU computes one wave, the drive reads the next wave. The next layer's router
                       posts its own exact reads before the mixer. Experts that the prompt uses a lot
@@ -16,6 +17,7 @@ expert numbers, and -1, which they skip, for experts that are not there. So a la
 ML5_EXPERT_STORE        the directory with the packs. Not set: all experts are in memory, as usual.
 ML5_EXPERT_GIB          memory for experts, with all buffers.
 ML5_EXPERT_STAGING_GIB  of which for what has been read but not yet copied to its slot; a power of two.
+ML5_PAGER_PRESTAGE      1: read early what the next layer will probably need. 0: do not. Not set: only two Sparks do.
 """
 
 from __future__ import annotations
@@ -54,7 +56,7 @@ WAVE = 64  # experts of a prefill's wave
 READERS = 16  # 1 MiB decode pieces, up to 8 MiB sequentially
 REPORT_S = 60
 PROFILE = Path(os.environ.get("XDG_CACHE_HOME", "/cache"), "ml5-expert-uses.json")
-_FILLS, _COPIES = 120, 128
+_FILLS, _COPIES, _NO_GUESS = 120, 128, 0xffffffff
 _SECTIONS = len(store.SECTIONS)
 _WEIGHTS = ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale")  # vLLM's names for them
 
@@ -78,6 +80,9 @@ class StepArgs(ctypes.Structure):
         ("slots", Slots),
         ("count", ctypes.c_int),
         ("layer", ctypes.c_int),
+        ("guesses", ctypes.c_void_p),
+        ("guess_count", ctypes.c_int),
+        ("guess_layer", ctypes.c_uint32),
     ]
 
 
@@ -119,6 +124,8 @@ def library() -> ctypes.CDLL:
         ("ml5_buffered", integer, [pointer]),
         ("ml5_drain", None, [pointer]),
         ("ml5_lend_lanes", None, [pointer]),
+        ("ml5_prestage", integer, [pointer]),
+        ("ml5_prestage_stats", None, [pointer, pointer]),
         ("ml5_map", integer, [pointer, u64, pointer]),
         ("ml5_unmap", integer, [pointer]),
         ("ml5_missing", integer, [pointer, integer, pointer, pointer]),
@@ -249,6 +256,18 @@ def slru_stats(host):
     return tuple(data)
 
 
+def prestages(tp: int) -> bool:
+    """Whether a rank reads the experts that the next MoE layer will probably need. Two Sparks do."""
+    return os.environ.get("ML5_PAGER_PRESTAGE", str(int(tp == 2))) == "1"
+
+
+def prestage_stats(host):
+    """Guessed records on which reading began, those then used, those complete when asked for, and whether guesses rest."""
+    data = (ctypes.c_uint64 * 4)()
+    library().ml5_prestage_stats(host, data)
+    return tuple(data)
+
+
 @dataclass
 class Lane:
     """One range of consecutive staging buffers, retired by the final GPU consumer."""
@@ -366,15 +385,19 @@ class Pager:
             if self.registered:
                 library().ml5_unmap(self.staging.data_ptr())
             raise OSError(error, os.strerror(error), str(path))
+        self.guesses = 0  # records that can be read before the next layer asks for them
         if parts == 1:
             # The next prefill's count event is downstream of all earlier
             # fills. No speculative I/O may outlive its prompt in this mode.
             library().ml5_lend_lanes(self.host)
+            if prestages(self.tp):
+                self.guesses = library().ml5_prestage(self.host)
         self.planner = ThreadPoolExecutor(1, thread_name_prefix="ml5-prefill")
         self.reported, self.totals, self.read_calls = time.monotonic(), (0,) * 5, 0
         self.ring_totals = ring_stats(self.host)
         self.decode_totals = decode_stats(self.host)
         self.slru_totals = slru_stats(self.host)
+        self.guess_totals = [0] * 3
         logger.info("%d of %d experts of each layer are resident, %.1f GiB, %d staging lanes",
                     self.slots, store.EXPERTS, self.slots * column / 2**30, len(self.lanes))
         logger.info("Expert store reads: %s", engine(self.host))
@@ -414,6 +437,11 @@ class Pager:
                 promo, demo, bypass = (a - b for a, b in zip(sc[:3], self.slru_totals[:3], strict=True))
                 details += f", slru_promo={promo} slru_demo={demo} slru_bypass={bypass} slru_prot={sc[3]}/{sc[4]}"
             self.slru_totals = sc
+            if self.guesses:
+                *counters, rest = prestage_stats(self.host)
+                begun, used, complete = (a - b for a, b in zip(counters, self.guess_totals, strict=True))
+                self.guess_totals = counters
+                details += f", guesses read={begun} used={used} complete={complete}" + " (resting, too few were right)" * bool(rest)
             if self.ring_totals:
                 counters = ring_stats(self.host)
                 shared, enters, ns, *pieces = (a - b for a, b in zip(counters, self.ring_totals, strict=True))
@@ -509,17 +537,21 @@ class Layer:
         host = torch.tensor(values, dtype=dtype, device="cpu", pin_memory=self.pager.device.type == "cuda")
         return host.to(self.pager.device, non_blocking=True)
 
-    def ask(self, ids: torch.Tensor) -> None:
+    def ask(self, ids: torch.Tensor, guess: tuple[Layer, torch.Tensor] | None = None) -> None:
         """Have the host read what a decode step lacks. Called as soon as the router has chosen, which in the
-        trunk is before the block's attention, so the drive works while that computes."""
+        trunk is before the block's attention, so the drive works while that computes. ``guess``: the next
+        layer, and the experts that it will probably ask for. The drive reads those after these."""
         if ids.numel() > min(_FILLS, self.pager.slots):
             raise ValueError("too many expert routes for one pager step")
         pager, self.ids = self.pager, ids  # ml5_fill reads them too: keep their memory
         self.asked = StepArgs(
             state=pager.state.data_ptr(), mailbox=pager.mailbox.data_ptr(), staging=pager.gpu_staging, stride=pager.stride,
             table=self.table.data_ptr(), ids=ids.data_ptr(), resident=pager.resident.data_ptr(), arrived=pager.arrived.data_ptr(),
-            slots=self.slots, count=ids.numel(), layer=self.index,
+            slots=self.slots, count=ids.numel(), layer=self.index, guess_layer=_NO_GUESS,
         )  # fmt: skip
+        if guess is not None:
+            following, likely = guess
+            self.asked.guesses, self.asked.guess_count, self.asked.guess_layer = likely.data_ptr(), likely.numel(), following.index
         _launch("ml5_post", current_stream(), self.asked)
         self.decision = None
         if not torch.cuda.is_current_stream_capturing():

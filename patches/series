@@ -88,3 +88,5 @@ patches/1602-chain-mixer.patch
 patches/1603-declare-mxfp8.patch
 patches/1701-verify-projections.patch
 patches/1801-w17-c4-overlap-and-handoff.patch
+patches/1901-w18-unified-consolidation.patch
+patches/1902-w18-copy-suffix.patch

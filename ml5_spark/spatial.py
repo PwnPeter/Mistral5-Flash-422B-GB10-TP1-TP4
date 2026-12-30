@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Sequence-parallel sublayer activations for b12x prefill."""
 import logging
+import os
 
 import torch
 
 logger = logging.getLogger("vllm.ml5_spark.spatial")
+CHAIN3 = os.environ.get("SPARKNET_ROCE_TOPOLOGY") == "chain3"
 
 
 def quantize_rows(x, extra_bytes=0):
@@ -39,9 +41,17 @@ def _planes(payload, x, tokens):
     return values.view(torch.float8_e4m3fn), scales
 
 
+def _gather_packet(packet, gather):
+    # One giant row cannot be sliced into Sparknet's ping-pong slots. Expose
+    # aligned packs to chain3's end -> hub -> opposite end relay, in wire order.
+    if CHAIN3 and packet.numel() % 16 == 0:
+        return gather(packet.view(-1, 16), 0).view(3, -1)
+    return gather(packet, 0)
+
+
 def gather_rows(x, tokens, gather):
     """One byte collective. Remove TP padding before b12x swizzles the global scales."""
-    return _planes(gather(quantize_rows(x), 0), x, tokens)
+    return _planes(_gather_packet(quantize_rows(x), gather), x, tokens)
 
 
 def prepare_gathered(weight, rows, dtype):
@@ -66,6 +76,9 @@ def gather_ffn(x, tokens):
     from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 
     payload = quantize_rows(x)
+    if CHAIN3:
+        data, scales = _planes(_gather_packet(payload, gather), x, tokens)
+        return QuantizedActivation(data, scales, x.dtype, data.shape, kMxfp8Dynamic)
     data = gather(payload[:, :x.numel()].view_as(x), 0)[:tokens].view(torch.float8_e4m3fn)
     scales = gather(payload[:, x.numel():].view(len(x), -1), 0)[:tokens]
     return QuantizedActivation(data, scales, x.dtype, data.shape, kMxfp8Dynamic)
@@ -76,7 +89,7 @@ def _projected(x, extra, write, group, side, layer):
     if side is None or torch.cuda.is_current_stream_capturing():
         buf = quantize_rows(x, extra)
         write(buf)
-        return buf if group is None else group.all_gather(buf, 0)
+        return buf if group is None else _gather_packet(buf, group.all_gather)
 
     from ml5_spark.strands import unpacked_beside
 
@@ -91,9 +104,9 @@ def _projected(x, extra, write, group, side, layer):
         _quantize_into(x, buf)
         # Queue weight restoration behind projection, without delaying the second send.
         with unpacked_beside(layer, side):
-            data = group.all_gather(buf[:, :size], 0)
+            data = _gather_packet(buf[:, :size], group.all_gather)
             main.wait_event(ready)
-            return data, group.all_gather(buf[:, size:], 0)
+            return data, _gather_packet(buf[:, size:], group.all_gather)
     except BaseException:
         main.wait_stream(side)
         raise

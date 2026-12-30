@@ -73,6 +73,8 @@
 #define RING_DEPTH 64           // reads in flight per ring, ML5_PAGER_QD
 #define RINGS 2                 // rings, each with its own thread, ML5_PAGER_RINGS
 #define MAX_RINGS 8
+#define GUESSES 24              // staging buffers after decode's, for what the next request may want (prestage.h)
+#define GUESS_READERS 4         // 1 MiB each: what a request can find in front of it on the drive
 // Wave 17: 8-way scan-resistant 2-segment SLRU (2 Probationary + 6 Protected per 8-way group).
 #define ML5_SLRU_WAYS 8u
 #define ML5_SLRU_PROB_WAYS 2u
@@ -118,6 +120,12 @@ struct piece {
   struct job* job;
 };
 
+struct guess {  // a record that the next request may want, in staging buffer ML5_FILLS + its index
+  int32_t expert;         // or -1: dropped or taken
+  uint32_t next, pieces;  // the next piece to read, of how many
+  uint32_t taken;         // the request that uses it
+};
+
 struct ring;
 
 struct ml5_pager {
@@ -150,6 +158,12 @@ struct ml5_pager {
   uint32_t head, tail, sleeping;  // of the queue, under the lock
   uint32_t claim;  // max pieces taken on the first pass of a shared burst
   atomic_uint_fast64_t shared_bursts, ring_reads[MAX_RINGS], ring_enters, ring_wait_ns;
+  int guesses, guess_layer, guessing;  // buffers for them, or 0; their layer; pieces of them being read
+  struct guess guess[GUESSES];         // under the lock, like the counts of one trial
+  uint32_t guess_begun, guess_used, guess_pause;
+  pthread_cond_t guessed;
+  pthread_t guesser[GUESS_READERS];
+  atomic_uint_fast64_t guess_stats[4];
 #ifdef POSIX_FADV_DONTNEED
   pthread_mutex_t fadv_lock;
   pthread_cond_t fadv_work;
@@ -253,22 +267,25 @@ static void read_piece(struct ml5_pager* p, const struct piece* piece) {
   }
 }
 
-// A piece is in its buffer. Return true only to the last completing reader.
-static int arrived(struct ml5_pager* p, const struct piece* piece) {
-  atomic_fetch_add_explicit(&p->bytes_read, piece->bytes, memory_order_relaxed);
-  atomic_fetch_sub_explicit(&p->flying, 1, memory_order_relaxed);
-  struct job* job = piece->job;
-  _Atomic uint32_t* ready = job->ready;
-  const uint32_t number = job->number;
-  // The acq_rel chain joins pieces completed on different readers/rings.
-  // After publishing ready the GPU or host may immediately reuse this job.
-  if (atomic_fetch_sub_explicit(&job->left, 1, memory_order_acq_rel) != 1) return 0;
+// A record is complete in its buffer.
+static void publish(_Atomic uint32_t* ready, uint32_t number) {
 #if defined(__aarch64__)
   __asm__ volatile("dmb sy" ::: "memory");  // include the GPU observing mapped memory
 #else
   atomic_thread_fence(memory_order_release);
 #endif
   atomic_store_explicit(ready, number, memory_order_release);
+}
+
+// A piece is in its buffer. Return true only to the last completing reader.
+static int arrived(struct ml5_pager* p, const struct piece* piece) {
+  atomic_fetch_add_explicit(&p->bytes_read, piece->bytes, memory_order_relaxed);
+  atomic_fetch_sub_explicit(&p->flying, 1, memory_order_relaxed);
+  struct job* job = piece->job;
+  // The acq_rel chain joins pieces completed on different readers/rings, and whoever took a guess.
+  // Only then is it settled whom to tell, and once told the GPU or host may immediately reuse this job.
+  if (atomic_fetch_sub_explicit(&job->left, 1, memory_order_acq_rel) != 1) return 0;
+  publish(job->ready, job->number);
   return 1;
 }
 
@@ -975,12 +992,15 @@ static void age(struct layer* l, double steps) {
   l->unit = 1;
 }
 
+#include "prestage.h"
+
 static void answer(struct ml5_pager* p, uint32_t number) {
   struct ml5_mailbox* m = p->mailbox;
   const int layer = m->layer;
   struct layer* l = &p->layer[layer];
   uint32_t wanted[ML5_EXPERTS / 32], n = 0, uses = 0;
   int32_t missing[ML5_FILLS];
+  uint32_t buffer[ML5_FILLS];
   memcpy(wanted, m->wanted, sizeof wanted);
   pthread_mutex_lock(&p->scores);
   age(l, 1);
@@ -1001,12 +1021,18 @@ static void answer(struct ml5_pager* p, uint32_t number) {
   // any slot metadata. Never wait for taken until answered is visible.
   const uint32_t first = n < depth ? n : depth;
   const int spread = !p->standalone && (n > 2 || uses > 20);
-  if (first) {
+  for (uint32_t i = 0; i < n; ++i) buffer[i] = i % depth;
+  if (first || p->guesses) {
     pthread_mutex_lock(&p->lock);
     const uint32_t start = p->tail;
-    for (uint32_t i = 0; i < first; ++i)
-      enqueue(p, layer, &missing[i], 1, i, word(&m->arrived[i]), number, piece);
-    dispatch(p, start, spread, 1);
+    for (uint32_t i = 0; i < first; ++i) {
+      const int guessed = take_guess(p, layer, missing[i], word(&m->arrived[i]), number);
+      if (guessed >= 0) buffer[i] = guessed;
+      else enqueue(p, layer, &missing[i], 1, i, word(&m->arrived[i]), number, piece);
+    }
+    for (int i = 0; i < p->guesses; ++i) drop_guess(p, i);
+    if (p->tail != start) dispatch(p, start, spread, 1);  // which unlocks
+    else pthread_mutex_unlock(&p->lock);
   }
   // A stale frequency profile can cycle the same few cold slots
   // between alternating routes. Keep one previous short step through
@@ -1019,13 +1045,14 @@ static void answer(struct ml5_pager* p, uint32_t number) {
   }
   for (uint32_t i = 0; i < n; ++i) {
     const int slot = cheapest_slot(p, l, keep);  // at most one slot per requested route
-    m->fill[i] = (struct ml5_fill){missing[i], place(p, l, missing[i], slot, ML5_SLRU_REF_BIT), (uint32_t)slot, i % depth};
+    m->fill[i] = (struct ml5_fill){missing[i], place(p, l, missing[i], slot, ML5_SLRU_REF_BIT), (uint32_t)slot, buffer[i]};
   }
   atomic_fetch_add(&p->uses[0], uses);
   atomic_fetch_add(&p->misses[0], n);
   atomic_fetch_add_explicit(&p->decode_posts, 1, memory_order_relaxed);
   atomic_fetch_add_explicit(&p->decode_bytes, n * l->bytes, memory_order_relaxed);
   m->count = n;
+  guess(p, m, number);
   atomic_store_explicit(word(&m->answered), number, memory_order_release);
   // Only a split or undersized bank needs to recycle buffers in this step.
   for (uint32_t i = first; i < n;) {
@@ -1136,6 +1163,7 @@ struct ml5_pager* ml5_open(const char* path, int layers, int slots, struct ml5_m
   pthread_mutex_init(&p->scores, NULL);
   pthread_cond_init(&p->work, NULL);
   pthread_cond_init(&p->done, NULL);
+  pthread_cond_init(&p->guessed, NULL);
 #ifdef POSIX_FADV_DONTNEED
   pthread_mutex_init(&p->fadv_lock, NULL);
   pthread_cond_init(&p->fadv_work, NULL);
@@ -1148,6 +1176,7 @@ struct ml5_pager* ml5_open(const char* path, int layers, int slots, struct ml5_m
 #endif
     pthread_cond_destroy(&p->work);
     pthread_cond_destroy(&p->done);
+    pthread_cond_destroy(&p->guessed);
     pthread_mutex_destroy(&p->lock);
     pthread_mutex_destroy(&p->scores);
     free(p->layer), free(p->job), free(p->loaded), free(p);
@@ -1246,6 +1275,7 @@ void ml5_add_layer(struct ml5_pager* p, int layer, uint64_t offset, uint64_t byt
 
 // Reads an expert into a staging buffer that is not for decode steps.
 void ml5_read(struct ml5_pager* p, int layer, int expert, int buffer) {
+  if (buffer >= ML5_FILLS) end_guesses(p);
   atomic_store(&p->loaded[buffer], 0);
   pthread_mutex_lock(&p->lock);
   const uint32_t start = p->tail;
@@ -1258,6 +1288,7 @@ void ml5_read_batch(struct ml5_pager* p, int layer, const int32_t* experts, int 
   if (count < 1 || buffer < p->steps_buffers || count > p->buffers - buffer) abort();
   for (int i = 0; i < count; ++i)
     if ((unsigned)experts[i] >= ML5_EXPERTS || (i && experts[i] <= experts[i - 1])) abort();
+  if (buffer + count > ML5_FILLS) end_guesses(p);
   atomic_store(&p->loaded[buffer], 0);
   pthread_mutex_lock(&p->lock);
   const uint32_t start = p->tail;
@@ -1402,8 +1433,10 @@ void ml5_close(struct ml5_pager* p) {
   pthread_mutex_lock(&p->lock);
   p->closing = 1;
   pthread_cond_broadcast(&p->work);
+  pthread_cond_broadcast(&p->guessed);
   pthread_mutex_unlock(&p->lock);
   pthread_join(p->server, NULL);
+  for (int i = 0; p->guesses && i < GUESS_READERS; ++i) pthread_join(p->guesser[i], NULL);
 #ifdef ML5_URING
   for (int i = 0; i < p->rings; ++i) pthread_join(p->ring[i].thread, NULL);
   for (int i = 0; i < p->rings; ++i) ring_free(&p->ring[i]);
@@ -1425,6 +1458,7 @@ void ml5_close(struct ml5_pager* p) {
   close(p->buffered);
   pthread_cond_destroy(&p->work);
   pthread_cond_destroy(&p->done);
+  pthread_cond_destroy(&p->guessed);
   pthread_mutex_destroy(&p->lock);
   pthread_mutex_destroy(&p->scores);
   free(p->layer), free(p->job), free(p->loaded), free(p);

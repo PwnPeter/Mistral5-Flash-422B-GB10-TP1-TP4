@@ -69,7 +69,7 @@ class Paged(unittest.TestCase):
             save_file(weights, cls.checkpoint / f"consolidated-{part}.safetensors")
         cpu_b12x.install(kernel)
 
-    def sparks(self, count: int, slots: int) -> list[PagedRank]:
+    def sparks(self, count: int, slots: int, buffers: int = 80) -> list[PagedRank]:
         group, pagers = spark.Group(count), []
         experts.main([str(self.checkpoint), str(self.stores), "--tp", str(count)])
         for rank in range(count):
@@ -77,9 +77,9 @@ class Paged(unittest.TestCase):
             entries = json.loads(path.with_suffix(".json").read_text())["layers"]
             self.assertEqual(path.stat().st_size, sum(experts.EXPERTS * entry["bytes"] for entry in entries))
             record = max(entry["bytes"] for entry in entries)
-            budget = slots * sum(entry["bytes"] for entry in entries) + (80 + 2 * pager.WAVE) * record + 4096
+            budget = slots * sum(entry["bytes"] for entry in entries) + (buffers + 2 * pager.WAVE) * record + 4096
             with torch.device("meta"):  # as in test_pager.py
-                pagers.append(pager.Pager(path, budget / 2**30, 80 * record / 2**30, torch.device("cpu")))
+                pagers.append(pager.Pager(path, budget / 2**30, buffers * record / 2**30, torch.device("cpu")))
             self.addCleanup(pagers[-1].close)
             self.assertEqual(pagers[-1].slots, slots)
         self.enterContext(mock.patch.object(pager, "pager", lambda: pagers[group.rank]))
@@ -100,8 +100,8 @@ class Paged(unittest.TestCase):
             counts.append(totals[1] + totals[3])
         return counts
 
-    def check(self, count: int, slots: int) -> None:
-        ranks = self.sparks(count, slots)
+    def check(self, count: int, slots: int, buffers: int = 80) -> list[PagedRank]:
+        ranks = self.sparks(count, slots, buffers)
         results = self.group.run(*(rank.run for rank in ranks))  # steps of up to eight tokens
         model.Equivalence.check_against_the_dense_model(self, results[0])
         in_steps = self.missed()
@@ -116,6 +116,7 @@ class Paged(unittest.TestCase):
                 self.assertTrue(torch.equal(a.table, b.table))
         for in_steps, in_all in zip(in_steps, self.missed(), strict=True):
             self.assertGreater(min(in_steps, in_all - in_steps), pager.WAVE)
+        return ranks
 
     def test_pack_preserves_every_native_code_and_scale_including_negative_zero(self):
         inputs = [torch.arange(2 * r * c, dtype=torch.int64).byte().reshape(2, r, c)
@@ -161,6 +162,24 @@ class Paged(unittest.TestCase):
             with mock.patch.object(moe, "dbo_enabled", return_value=True):
                 moe._ml5_ask_for_experts(logits, 42)
                 fake.routing_function.assert_not_called()
+
+    def test_a_decode_step_also_guesses_for_the_next_moe_and_a_prompt_does_not(self):
+        layers = {"here": mock.Mock(), "next": mock.Mock()}
+        ids, likely = (torch.full((2, 10), i, dtype=torch.int32) for i in (1, 2))
+        here = mock.Mock(experts_name="here", experts_per_token=10, following=43)
+        here.routing_function.return_value = None, ids
+        following = mock.Mock(experts_name="next", following=None)
+        following.likely_experts.return_value = likely
+        with (mock.patch.dict(moe._PAGED_MOES, {42: here, 43: following}), mock.patch.object(pager, "layer", layers.get),
+              mock.patch.object(moe, "dbo_enabled", return_value=False)):
+            streams = torch.empty(pager.STEP_TOKENS, 8)
+            moe._ml5_ask_for_experts(torch.empty(pager.STEP_TOKENS, 512), 42, streams)
+            layers["here"].ask.assert_called_once_with(ids, (layers["next"], likely))
+            following.likely_experts.assert_called_once_with(streams)
+            moe._ml5_ask_for_experts(torch.empty(pager.STEP_TOKENS + 1, 512), 42, streams)
+            layers["here"].prefetch.assert_called_once_with(ids)
+            following.likely_experts.assert_called_once()
+            self.assertEqual(layers["next"].mock_calls, [])
 
     def test_shared_experts_fork_before_paged_compute_and_join_after_projection(self):
         order = []
@@ -216,6 +235,17 @@ class Paged(unittest.TestCase):
 
     def test_two_sparks_with_half_of_the_experts_in_memory(self):
         self.check(2, 250)
+
+    def test_two_sparks_that_read_what_the_next_moe_will_probably_need(self):
+        ranks = self.check(2, 250, 144)
+        for rank, paging in zip(ranks, self.pagers, strict=True):
+            trunk = [m for m in rank.model.modules() if isinstance(m, moe.MistralLatentMoE)]
+            self.assertGreater(len(trunk), 1)
+            self.assertEqual([m.following for m in trunk], [*map(id, trunk[1:]), None])
+            begun, used, complete, _ = pager.prestage_stats(paging.host)
+            self.assertTrue(begun >= used >= complete > 0, (begun, used, complete))
+        for draft in (m for m in ranks[0].draft.modules() if isinstance(m, moe.MistralLatentMoE)):
+            self.assertIsNone(draft.following)
 
 
 if __name__ == "__main__":

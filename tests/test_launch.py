@@ -220,11 +220,17 @@ class CommandTest(Case):
             nodes = launch.load_nodes(chosen)
             for node in nodes:
                 command, env = launch.rank_command(nodes, node, planned())
-                for key in ("SP_RESIDUAL", "SP_MXFP8_AG", "SP_MXFP8_GDP_AG", "SP_MXFP8_QKV_AG", "BATCH_SHORT", "STRANDS", "BF12_PROJECTIONS", "FUSE_ROCE"):
+                for key in ("SP_RESIDUAL", "SP_MXFP8_AG", "SP_MXFP8_GDP_AG", "SP_MXFP8_QKV_AG", "BATCH_SHORT"):
                     name = "VLLM_ML5_" + key
                     default = "2048" if key == "SP_RESIDUAL" else "1"
                     self.assertEqual(env.get(name), default if tp >= 3 else None)
                     if tp >= 3:
+                        _, off = launch.rank_command(nodes, node, planned(env=[(name, "0")]))
+                        self.assertEqual(off, env | {name: "0"})
+                for key in ("STRANDS", "BF12_PROJECTIONS", "FUSE_ROCE"):
+                    name = "VLLM_ML5_" + key
+                    self.assertEqual(env.get(name), "1" if tp >= 2 else None)
+                    if tp >= 2:
                         _, off = launch.rank_command(nodes, node, planned(env=[(name, "0")]))
                         self.assertEqual(off, env | {name: "0"})
                 asked = [option(command, name) for name in ("--max-model-len", "--max-num-seqs", "--max-num-batched-tokens")]
@@ -334,13 +340,15 @@ class StartTest(Case):
         for chosen in ("a", "ab", *launch.CHAINS, "abdc"):
             nodes = launch.load_nodes(chosen)
             for rank in nodes:
-                for key in ("ML5_LOAD_EXCHANGE", "ML5_PREFILL_SCRATCH", "VLLM_ML5_SHORT_PROFILE", "VLLM_ML5_FUSE_MIXER", "VLLM_ML5_OVERLAP_GATHER",
+                for key in ("ML5_LOAD_EXCHANGE", "ML5_PREFILL_SCRATCH", "VLLM_ML5_SHORT_PROFILE", "VLLM_ML5_OVERLAP_GATHER",
                             "VLLM_ML5_LANE_DEPTH", "VLLM_ML5_PACKED_VERIFY"):
                     value = "0" if len(nodes) == 3 and key.endswith(("LANE_DEPTH", "PACKED_VERIFY")) else "1"
                     if key == "VLLM_ML5_OVERLAP_GATHER":
                         value = "2"
                     self.assertEqual(launch.node_environment(nodes, rank).get(key), value if len(nodes) >= 3 else None)
                     self.assertNotIn(key, launch.node_environment(nodes, rank, reference=True))
+                self.assertEqual(launch.node_environment(nodes, rank).get("VLLM_ML5_FUSE_MIXER"), "1" if len(nodes) >= 2 else None)
+                self.assertNotIn("VLLM_ML5_FUSE_MIXER", launch.node_environment(nodes, rank, reference=True))
 
     def test_mixed_strands_cannot_spend_the_preflight_floor(self):
         for chosen in ("abd", "abdc"):

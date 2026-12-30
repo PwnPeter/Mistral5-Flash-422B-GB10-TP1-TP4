@@ -28,26 +28,28 @@ for lib in sm121 strands pager; do
     if grep '^ELF file' "$lib.cubins" | grep -v 'sm_121a\.cubin'; then exit 1; fi
     cuobjdump -lptx "$binary" >"$lib.ptx-list" 2>&1
     if grep -E '^PTX file[[:space:]]+[0-9]+' "$lib.ptx-list"; then exit 1; fi
-    awk -v name="$lib" '/bytes spill stores/{total++}
+    awk -v name="$lib" '/bytes spill stores/{total++; if (!/ 0 bytes spill stores, 0 bytes spill loads/) exit 1}
         END {if (!total) exit 1; print name, total, "spill-free reports, sm_121a cubins only"}' "$lib.ptxas"
 done
 
 # The pair of single-warp split geometries must bypass the shared
-# reduction for both row counts, and K=5632 split must stay <= 64 regs
-# (full SM121a occupancy, avoiding the 70-reg cliff seen when Across prefetched).
+# reduction for both row counts, and the K=2816 and 5632 splits of up to eight
+# rows must stay <= 64 regs (full SM121a occupancy, avoiding the 70-reg cliff
+# seen when Across prefetched, and the 66 regs of Wave 17's epilogue).
 awk '/Function properties .*4gemvILi[12]ELb1ELi(2432|7552)ELi2ELi1ELb0E/{one=1}
      one && /Used .* registers/{
        if (!/used 0 barriers/ || /bytes smem/) exit 1
        one=0; found++
      }
-     /Function properties .*4gemvILi1ELb1ELi5632ELi2ELi4ELb0E/{split5632=1}
-     split5632 && /Used [0-9]+ registers/{
+     /Function properties .*4gemvILi1ELb1ELi(2816|5632)ELi2ELi[24]ELb0E/{k=$0; sub(/^.*ELb1ELi/, "", k)}
+     k && /Used [0-9]+ registers/{
        regs = $0; sub(/^.*Used /, "", regs); sub(/ registers.*$/, "", regs)
-       if (regs + 0 > 64) { print "K=5632 split exceeded 64 regs:", regs; exit 1 }
-       split5632=0; split5632_ok++
+       if (regs + 0 > 64) { print "K=" k+0, "split exceeded 64 regs:", regs+0; bad=1 }
+       else splits_ok++
+       k=""
      }
-     END{print "SM121a direct split writers without barriers or shared memory:",found,"(K=5632 split <=64 regs ok:",split5632_ok+0,")"
-         if (one || found!=4 || split5632 || split5632_ok!=1) exit 1}' strands.ptxas
+     END{print "SM121a direct split writers without barriers or shared memory:",found,"(splits <=64 regs ok:",splits_ok+0,"of 2)"
+         if (bad || one || found!=4 || splits_ok!=2) exit 1}' strands.ptxas
 
 # PTX order alone cannot exclude a load hoisted by ptxas. On SM121a
 # ACQBULK is the programmatic wait and the coherent uint4 reads become
@@ -74,3 +76,14 @@ awk '/Function :/ {
          exit !(variant==53 && length(waits)==variant && length(reads)==variant &&
                 length(prefetch)==24 && nonpdl==2 && !bad &&
                 small_loads==4 && wide_loads==4)}' strands.sass
+
+# Apply the same dependency rule to the four local and six RoCE (TP2/TP3/TP4) mixer variants.
+cuobjdump -sass ml5_spark/libml5_sm121.so > sm121.sass
+awk '/Function :/ {
+       reader = /wide_write_read_rms_norm/
+       if (reader) { variant++; waited=0 }
+     }
+     reader && /ACQBULK/ {waited=1; waits[variant]=1}
+     reader && /LDG\.E\.128\.STRONG\.SM/ {reads[variant]=1; if (!waited) bad++}
+     END{print "SM121a mixer readers",variant,"ordering errors",bad+0
+         exit !(variant==10 && length(waits)==variant && length(reads)==variant && !bad)}' sm121.sass

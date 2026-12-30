@@ -13,26 +13,26 @@
   </g>
   <g fill="none" stroke="#21262d" stroke-width="1" shape-rendering="crispEdges">
     <path d="M248.5 96V334 M248.5 370V432"/>
-    <path d="M368.5 96V334 M368.5 370V432"/>
-    <path d="M488.5 96V334 M488.5 370V432"/>
-    <path d="M608.5 96V334 M608.5 370V432"/>
-    <path d="M728.5 96V334 M728.5 370V432"/>
+    <path d="M360.5 96V334 M360.5 370V432"/>
+    <path d="M472.5 96V334 M472.5 370V432"/>
+    <path d="M584.5 96V334 M584.5 370V432"/>
+    <path d="M696.5 96V334 M696.5 370V432"/>
     <path d="M28 341.5H852"/>
   </g>
   <g font-size="10.5" font-weight="600" letter-spacing="0.5" fill="#8b949e">
     <text x="28" y="88">NATIVE MXFP4 EXPERTS (4&#215; &amp; 3&#215; GB10)</text>
     <text x="28" y="362">QUANTIZED WEIGHTS (4&#215; GB10 UNCAPPED)</text>
   </g>
-  <rect x="248" y="100" width="396.6" height="20" rx="4" fill="#10b981"/>
-  <rect x="248" y="134" width="373.8" height="20" rx="4" fill="#586575"/>
-  <rect x="248" y="168" width="345.0" height="20" rx="4" fill="#586575"/>
-  <rect x="248" y="202" width="330.0" height="20" rx="4" fill="#586575"/>
-  <rect x="248" y="236" width="289.8" height="20" rx="4" fill="#0d9488"/>
-  <rect x="248" y="270" width="265.2" height="20" rx="4" fill="#586575"/>
-  <rect x="248" y="304" width="212.4" height="20" rx="4" fill="#586575"/>
+  <rect x="248" y="100" width="413.8" height="20" rx="4" fill="#10b981"/>
+  <rect x="248" y="134" width="348.9" height="20" rx="4" fill="#586575"/>
+  <rect x="248" y="168" width="322.0" height="20" rx="4" fill="#586575"/>
+  <rect x="248" y="202" width="308.0" height="20" rx="4" fill="#586575"/>
+  <rect x="248" y="236" width="277.8" height="20" rx="4" fill="#0d9488"/>
+  <rect x="248" y="270" width="247.5" height="20" rx="4" fill="#586575"/>
+  <rect x="248" y="304" width="198.2" height="20" rx="4" fill="#586575"/>
   <g fill="#2b3440" stroke="#484f58" stroke-width="1">
-    <rect x="248" y="374" width="468.0" height="20" rx="4"/>
-    <rect x="248" y="408" width="420.0" height="20" rx="4"/>
+    <rect x="248" y="374" width="436.8" height="20" rx="4"/>
+    <rect x="248" y="408" width="408.8" height="20" rx="4"/>
   </g>
   <g font-size="12.5" font-weight="500" text-anchor="end">
     <text x="232" y="114.5" fill="#f0f6fc">This Engine (4&#215; GB10)</text>
@@ -46,21 +46,21 @@
     <text x="232" y="422.5" fill="#8b949e">getrefined s20 (6-bit)</text>
   </g>
   <g font-size="12" font-weight="500" paint-order="stroke" stroke="#0d1117" stroke-width="6" stroke-linejoin="round">
-    <text x="655" y="114.5"><tspan font-weight="600" fill="#f0f6fc">66.1 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#3fb950">2 GHz cap</tspan></text>
-    <text x="632" y="148.5" fill="#c9d1d9">62.3 tok/s</text>
-    <text x="603" y="182.5" fill="#c9d1d9">57.5 tok/s</text>
-    <text x="588" y="216.5" fill="#c9d1d9">55.0 tok/s</text>
-    <text x="548" y="250.5"><tspan font-weight="600" fill="#f0f6fc">48.3 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#3fb950">2-cable / tri</tspan></text>
-    <text x="523" y="284.5" fill="#c9d1d9">44.2 tok/s</text>
-    <text x="470" y="318.5" fill="#c9d1d9">35.4 tok/s</text>
-    <text x="726" y="388.5" fill="#8b949e">78.0 tok/s</text>
-    <text x="678" y="422.5" fill="#8b949e">70.0 tok/s</text>
+    <text x="672" y="114.5"><tspan font-weight="600" fill="#f0f6fc">73.9 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#3fb950">2 GHz cap</tspan></text>
+    <text x="607" y="148.5" fill="#c9d1d9">62.3 tok/s</text>
+    <text x="580" y="182.5" fill="#c9d1d9">57.5 tok/s</text>
+    <text x="566" y="216.5" fill="#c9d1d9">55.0 tok/s</text>
+    <text x="536" y="250.5"><tspan font-weight="600" fill="#f0f6fc">49.6 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#3fb950">2-cable / tri</tspan></text>
+    <text x="506" y="284.5" fill="#c9d1d9">44.2 tok/s</text>
+    <text x="456" y="318.5" fill="#c9d1d9">35.4 tok/s</text>
+    <text x="695" y="388.5" fill="#8b949e">78.0 tok/s</text>
+    <text x="667" y="422.5" fill="#8b949e">73.0 tok/s</text>
   </g>
   <g font-size="11" fill="#6e7681" text-anchor="middle">
     <text x="248" y="450">0</text>
-    <text x="368" y="450">20</text>
-    <text x="488" y="450">40</text>
-    <text x="608" y="450">60</text>
-    <text x="728" y="450">80</text>
+    <text x="360" y="450">20</text>
+    <text x="472" y="450">40</text>
+    <text x="584" y="450">60</text>
+    <text x="696" y="450">80</text>
   </g>
 </svg>

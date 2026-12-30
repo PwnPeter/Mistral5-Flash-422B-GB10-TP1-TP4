@@ -2,6 +2,7 @@
 """Exercise the seed TP3 memory votes with three real CPU ranks on loopback."""
 import multiprocessing
 import os
+import sys
 import tempfile
 import time
 import unittest
@@ -70,7 +71,7 @@ def install(rank, group, check):
 
 def check_fabrics(rank, directory):
     check = unittest.TestCase()
-    os.environ["GLOO_SOCKET_IFNAME"] = "lo"
+    os.environ["GLOO_SOCKET_IFNAME"] = "lo0" if sys.platform == "darwin" else "lo"
     dist.init_process_group("gloo", rank=rank, world_size=3, init_method=f"file://{directory}/group",
                             timeout=timedelta(seconds=45))
     group = Record(world_size=3, cpu_group=dist.group.WORLD)

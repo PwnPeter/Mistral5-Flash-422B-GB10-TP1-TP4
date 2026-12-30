@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "dependent_load.cuh"
+
 // Sparknet owns the proxy, epochs, registered slots and stream ordering.
 struct Ml5Roce {
   unsigned char *send, *recv, *flags, *ctrl;
@@ -33,13 +35,13 @@ __device__ __forceinline__ unsigned stage_update(const Ml5Roce& r, const uint4* 
 #pragma unroll 3
       for (int p = tid; p < packs; p += 256) {
         const int i = base + p;
-        dst[i] = local_sum(src[i], r.addend[i]);
+        dst[i] = local_sum(dependent_load(src + i), dependent_load(r.addend + i));
       }
     } else {
 #pragma unroll 3
       for (int p = tid; p < packs; p += 256) {
         const int i = base + p;
-        dst[i] = src[i];
+        dst[i] = dependent_load(src + i);
       }
     }
   }
