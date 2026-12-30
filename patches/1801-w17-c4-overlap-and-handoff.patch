@@ -1,0 +1,118 @@
+Wave 17 C4 overlap & verify-to-draft handoff cuts:
+1. Default to doorbell-first RoCE overlap across M=1..16 on 2-hop fabrics
+   (ring4, chain3) so router/latent projections do not serialize behind the
+   2-hop transfer; preserve M>4 project-first on 1-hop direct triangle and
+   unset test topology, with VLLM_ML5_PROJECT_FIRST_ROWS for zero-rebuild A/B.
+2. Skip the redundant GPU index-gather of req_states.draft_tokens immediately
+   after writing draft_tokens when a speculator proposed them.
+3. Track the clean -1 tail of DraftModelSpeculator.idx_mapping so steady-state
+   decode steps skip redundant .fill_(-1) CUDA launches before draft prefill.
+
+--- a/vllm/models/mistral/mistral_large5/nvidia/prefetch.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/prefetch.py
+@@ -44,6 +44,18 @@
+ )
+ if not _CHAIN_ROWS.issubset(range(1, 17)):
+     raise ValueError("chain mixer rows must be in 1..16")
++_PROJECT_FIRST_RAW = os.environ.get("VLLM_ML5_PROJECT_FIRST_ROWS")
++_PROJECT_FIRST_ROWS = (
++    frozenset()
++    if _PROJECT_FIRST_RAW is None and _TOPOLOGY in ("ring4", "chain3")
++    else (
++        frozenset(range(5, 17))
++        if _PROJECT_FIRST_RAW is None
++        else frozenset(int(s) for s in _PROJECT_FIRST_RAW.split(",") if s)
++    )
++)
++if not _PROJECT_FIRST_ROWS.issubset(range(1, 17)):
++    raise ValueError("project-first rows must be in 1..16")
+ ENABLED = sm121.PREFETCH_BYTES > 0 or FUSE_ROCE
+ OVERLAP_SHORTCUT = os.environ.get("VLLM_ML5_OVERLAP_SHORTCUT", "0") == "1"
+ # Beyond this, kernels are bound by compute and the prefetch only takes L2 from them.
+@@ -109,6 +121,10 @@
+     if _TOPOLOGY == "chain3":
+         return rows in _CHAIN_ROWS
+     return True
++
++
++def project_first_for(rows: int) -> bool:
++    return rows in _PROJECT_FIRST_ROWS
+ 
+ 
+ def fuse_mixer(rows: int) -> bool:
+@@ -183,7 +199,7 @@
+         return mixer, project(moe.gate, shortcut), moe.routed_expert_down_proj(rows)[0]
+     return project_beside(
+         tensor_model_parallel_all_reduce, mixer, moe, shortcut, rows,
+-        project_first=tight and mixer.shape[0] > 4,
++        project_first=tight and project_first_for(mixer.shape[0]),
+     )
+ 
+ 
+--- a/vllm/models/mistral/mistral_large5/nvidia/model.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/model.py
+@@ -567,7 +567,7 @@
+             if fused_shortcut:
+                 result, router_logits, routed_input = prefetch.project_beside(
+                     read_ffn, update, self.mlp, block_input[1][0], down,
+-                    project_first=num_tokens > 4,
++                    project_first=prefetch.project_first_for(num_tokens),
+                 )
+             else:
+                 result = read_ffn(update)
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -2631,7 +2631,8 @@
+         if self.num_speculative_steps > 0:
+             # Spec-decode and diffusion LLMs both use draft tokens but the latter does
+             # not have a speculator (i.e. self.speculator is None)
+-            draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
++            if self.speculator is None:
++                draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
+             self.draft_tokens_handler.set_draft_tokens(
+                 input_batch, draft_tokens[:, :num_spec_tokens]
+             )
+--- a/vllm/v1/worker/gpu/spec_decode/speculator.py
++++ b/vllm/v1/worker/gpu/spec_decode/speculator.py
+@@ -237,9 +237,10 @@
+             max_num_tokens=self.max_num_tokens,
+             device=device,
+         )
+-        self.idx_mapping = torch.zeros(
+-            self.max_num_reqs, dtype=torch.int64, device=device
+-        )
++        self.idx_mapping = torch.full(
++            (self.max_num_reqs,), -1, dtype=torch.int64, device=device
++        )
++        self._idx_tail_clean_from = 0
+         self.temperature = torch.zeros(
+             self.max_num_reqs, dtype=torch.float32, device=device
+         )
+@@ -752,10 +753,15 @@
+         # always get it; a dummy batch gets it for every row, since its arange
+         # idx_mapping names request-state slots with stale block tables.
+         if dummy_run:
+-            self.idx_mapping.fill_(-1)
++            if getattr(self, "_idx_tail_clean_from", self.max_num_reqs) > 0:
++                self.idx_mapping.fill_(-1)
++                self._idx_tail_clean_from = 0
+         else:
+             self.idx_mapping[:num_reqs].copy_(idx_mapping)
+-            self.idx_mapping[num_reqs:].fill_(-1)
++            prev = getattr(self, "_idx_tail_clean_from", self.max_num_reqs)
++            if num_reqs < prev:
++                self.idx_mapping[num_reqs:prev].fill_(-1)
++            self._idx_tail_clean_from = num_reqs
+ 
+     def _build_uniform_batch_dp_sync(
+         self,
+--- a/vllm/v1/worker/gpu/spec_decode/autoregressive/speculator.py
++++ b/vllm/v1/worker/gpu/spec_decode/autoregressive/speculator.py
+@@ -121,6 +121,7 @@
+         # As in dummy runs, -1 keeps draft steps from writing KV through a
+         # request-state row's stale block ids.
+         self.idx_mapping.fill_(-1)
++        self._idx_tail_clean_from = 0
+         self.current_draft_step.zero_()
+ 
+         assert self.prefill_cudagraph_manager is not None

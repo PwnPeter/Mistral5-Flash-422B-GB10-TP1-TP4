@@ -218,8 +218,10 @@ __device__ __forceinline__ uint4 dependent_load(const uint4* src) {
 #endif
 }
 
+template <bool InBounds = false>
 __device__ __forceinline__ uint4 load_x(const Args& a, int k, int row, int col, int half) {
-  return dependent_load(a.x + ((row < a.rows ? row : a.rows - 1) * k + col) / 8 + half);
+  const int r = InBounds ? row : (row < a.rows ? row : a.rows - 1);
+  return dependent_load(a.x + (r * k + col) / 8 + half);
 }
 
 // Logical splits follow the native FP32 reduction tree. Small N can spread
@@ -264,8 +266,12 @@ __global__ void gemv(Args a) {
   unsigned second_scale = scale_next;
   cudaGridDependencySynchronize();
   cudaTriggerProgrammaticLaunchCompletion();
-  uint4 next_x[M][2];
-  if constexpr (Deep) {
+  // Wave 17: double-buffer activations in registers only for M == 1 (1..8 rows).
+  // For M == 2 (9..16 rows, C4 verify), keep the 2-deep weight pipeline while
+  // loading L1/L2-hot activations per half to cut 16 live registers and boost SM121a occupancy.
+  constexpr bool BufferX = Deep && M == 1;
+  [[maybe_unused]] uint4 next_x[BufferX ? M : 1][2];
+  if constexpr (BufferX) {
 #pragma unroll
     for (int i = 0; i < 2 * M; ++i)
       next_x[i / 2][i % 2] = load_x(a, k, i / 2 * 8 + row, col_next, i % 2);
@@ -275,11 +281,13 @@ __global__ void gemv(Args a) {
     const Record now = next;
     const int col = col_next, later = step + ahead;
     const unsigned both = scale_next;
-    uint4 current_x[M][2];
+    [[maybe_unused]] uint4 current_x[BufferX ? M : 1][2];
     if (step + 1 < steps) col_next = column(start + step + 1, step + 1, steps, quad);
     if constexpr (Deep) {
       next = second_tile;
       scale_next = second_scale;
+    }
+    if constexpr (BufferX) {
 #pragma unroll
       for (int i = 0; i < 2 * M; ++i) {
         current_x[i / 2][i % 2] = next_x[i / 2][i % 2];
@@ -310,19 +318,27 @@ __global__ void gemv(Args a) {
 #pragma unroll
     for (int half = 0; half < 2; ++half) {
       uint4 activation[M];
+      if constexpr (BufferX) {
+#pragma unroll
+        for (int m = 0; m < M; ++m) activation[m] = current_x[m][half];
+      } else if constexpr (M == 2) {
+        // M == 2 is only dispatched for a.rows > 8, so row (0..7) is always in bounds.
+        activation[0] = load_x<true>(a, k, row, col, half);
+        activation[1] = load_x<false>(a, k, 8 + row, col, half);
+      } else {
+        activation[0] = load_x<false>(a, k, row, col, half);
+      }
+      // Split first/second MMA live ranges so first[4] and second[4] never coexist in registers.
+      const unsigned v0 = w[half * 2], v2 = w[half * 2 + 4];
+      const unsigned first[4] = {scaled(v0, sa), scaled(v2, sb), scaled(v0 >> 16, sa), scaled(v2 >> 16, sb)};
 #pragma unroll
       for (int m = 0; m < M; ++m)
-        activation[m] = Deep ? current_x[m][half] : load_x(a, k, m * 8 + row, col, half);
-      unsigned v0 = w[half * 2], v1 = w[half * 2 + 1];
-      unsigned v2 = w[half * 2 + 4], v3 = w[half * 2 + 5];
-      unsigned first[4] = {scaled(v0, sa), scaled(v2, sb), scaled(v0 >> 16, sa), scaled(v2 >> 16, sb)};
-      unsigned second[4] = {scaled(v1, sa), scaled(v3, sb), scaled(v1 >> 16, sa), scaled(v3 >> 16, sb)};
+        tensor_core(acc[m], first, activation[m].x, activation[m].y);
+      const unsigned v1 = w[half * 2 + 1], v3 = w[half * 2 + 5];
+      const unsigned second[4] = {scaled(v1, sa), scaled(v3, sb), scaled(v1 >> 16, sa), scaled(v3 >> 16, sb)};
 #pragma unroll
-      for (int m = 0; m < M; ++m) {
-        const uint4 x = activation[m];
-        tensor_core(acc[m], first, x.x, x.y);
-        tensor_core(acc[m], second, x.z, x.w);
-      }
+      for (int m = 0; m < M; ++m)
+        tensor_core(acc[m], second, activation[m].z, activation[m].w);
     }
   }
 
@@ -335,29 +351,34 @@ __global__ void gemv(Args a) {
       if (m < a.rows) a.partials[((blockIdx.x % splits) * a.rows + m) * a.n + n] = 0.0f + acc[i / 4][i % 4];
     }
   } else {
-    __shared__ float part[W ? (Across ? W : S * W) : 8][M * 4][32];
+    // Stride-33 padding gives 0-way bank conflicts on both warp store and coalesced
+    // row-major load (idx = m * 16 + col), while skipping masked rows m >= a.rows.
+    __shared__ float part[W ? (Across ? W : S * W) : 8][M * 4][33];
 #pragma unroll
     for (int i = 0; i < M * 4; ++i) part[warp][i][lane] = acc[i / 4][i % 4];
     __syncthreads();
-    int workers = Across ? warps : warps * splits;
-    for (int i = warp; i < M * 4; i += workers) {
+    const int workers = Across ? warps : warps * splits;
+    const int total_out = a.rows * 16;
+    const int stride_t = workers * 32;
+    for (int idx = threadIdx.x; idx < total_out; idx += stride_t) {
+      const int m = idx >> 4, col = idx & 15;
+      const int i_src = ((m >> 3) << 2) | ((col >> 3) << 1) | (m & 1);
+      const int lane_src = ((col & 7) << 2) | ((m >> 1) & 3);
       float sum = 0;
       for (int s = 0; s < (Across ? 1 : splits); ++s) {
-        int pos = s * warps;
+        const int pos = s * warps;
         float v = 0;
         if (M == 1 && (warps & 1) == 0) {
           for (int j = 0; j < warps / 2; ++j)
-            v += part[pos + j][i][lane] + part[pos + j + warps / 2][i][lane];
+            v += part[pos + j][i_src][lane_src] + part[pos + j + warps / 2][i_src][lane_src];
         } else {
-          for (int j = 0; j < warps; ++j) v += part[pos + j][i][lane];
+          for (int j = 0; j < warps; ++j) v += part[pos + j][i_src][lane_src];
         }
         sum += v;
       }
-      const int m = i / 4 * 8 + 2 * quad + i % 2, n = block * 16 + row + ((i >> 1) & 1) * 8;
-      if (m < a.rows) {
-        if (Across) a.partials[((blockIdx.x % splits) * a.rows + m) * a.n + n] = sum;
-        else a.y[m * a.n + n] = __float2bfloat16_rn(sum);
-      }
+      const int n = block * 16 + col;
+      if (Across) a.partials[((blockIdx.x % splits) * a.rows + m) * a.n + n] = sum;
+      else a.y[m * a.n + n] = __float2bfloat16_rn(sum);
     }
   }
 }

@@ -19,7 +19,7 @@ cluster coordinator invokes `launch.sh --local` once on each selected host. Rank
 
 ## 2. What runs
 
-The build recipe retains `ml5-spark:latest` as its compatibility tag. It applies 85 patches with zero fuzz, including 54 local patches. The pinned ring-s8 sources supply the trunk and expert kernels. Patches 0701, 0702, 0703 and 0705 retain warmup, ordered scoring, long prompt admission and paged prefill. Wave 10 adds 1301–1303 to the Wave 9 series.
+The build recipe retains `ml5-spark:latest` as its compatibility tag. It applies 86 patches with zero fuzz, including 55 local patches. The pinned ring-s8 sources supply the trunk and expert kernels. Patches 0701, 0702, 0703 and 0705 retain warmup, ordered scoring, long prompt admission and paged prefill. Wave 10 adds 1301–1303 to the Wave 9 series.
 
 | Patch | Responsibility |
 |---|---|
@@ -52,6 +52,7 @@ The build recipe retains `ml5-spark:latest` as its compatibility tag. It applies
 | 1602 | Select mixer overlap by fabric and measured chain row count |
 | 1603 | Declare target and draft MXFP8 plans before profiling and warmup |
 | 1701 | Start router and latent projections first on resident verify batches of 5–16 rows |
+| 1801 | Doorbell-first RoCE overlap on 2-hop fabrics (ring4/chain3) and verify-to-draft handoff cuts |
 
 Device code lives in `csrc/ml5_strands.cu`, `csrc/wide_roce.cuh` and `csrc/ml5_sm121.cu`. The selectors, activation buffers and checkpoint readers live in `ml5_spark`.
 

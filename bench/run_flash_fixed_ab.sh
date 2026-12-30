@@ -6,7 +6,8 @@
 #   - Prefix-cache bypass uses ONLY fixed deterministic salt indices (0, 1, 2), identical across every arm.
 #   - Logs C1 AND C4 Prometheus metrics (step_ms, drafts, toks_step, steps, per_req_tg, agg_tok_s, preemptions).
 #   - Logs cold prefill verification (kv_computed == prompt_tokens, server_pp_tok_s, wall pp_tok_s).
-#   - Enforces <= 58 C cooling across all 4 GB10 nodes before every arm/topology run.
+#   - Enforces <= 58 C cooling (or smart per-node thermal plateau calibration: dT/dt <= 0,
+#     all nodes < 74 C, dSwTh == 0 held for --plateau-s 30s) before every arm/topology run.
 #   - Captures per-node SM clocks, GPU temps, power, MemAvailable, and SW/HW Thermal Slowdown counters
 #     before, during (1 Hz sampler), and after each run across spark-node-{a,b,c,d}.
 #   - Drops OS page caches on all 4 nodes before every boot (prevents post-pack TP2 67->66 GiB shrinkage).
@@ -21,6 +22,12 @@ TOPOLOGIES="tp4,tp3,tp2_uring,tp2_pread,tp1_uring"
 TRIANGLE_MAP=""
 MAX_TEMP_C=58
 COOL_TIMEOUT_S=360
+COOL_POLL_S=10
+PLATEAU_S=30
+PLATEAU_MAX_TEMP_C=74
+PLATEAU_BAND_C=1.0
+NODE_MAX_TEMPS=()
+COOL_ONLY=0
 STRICT_COOL=0
 C1_REPS=3
 C4_REPS=3
@@ -46,8 +53,15 @@ Options:
   --model-dir PATH      Checkpoint directory on GB10 (default: /mnt/ml5-422b/flat)
   --out DIR             Output directory (default: ~/ml5-bench/fixed-ab-YYYYmmdd-HHMMSS)
   --max-temp C          Cool all 4 GB10s to <= C deg before each run (default: 58)
+  --node-max-temp SPEC  Per-node target override, e.g. spark-node-c=72 or c=72 (repeatable/CSV)
+  --plateau-s SEC       Steady-state thermal plateau pass after SEC of dT/dt <= 0,
+                        all nodes < --plateau-max-temp and dSwTh == 0 (default: 30; 0 disables)
+  --plateau-max-temp C  Strict ceiling (< C deg) for every node during plateau pass (default: 74)
+  --plateau-band-c C    Max allowed drop over --plateau-s for nodes > --max-temp (default: 1.0)
+  --cool-poll-s SEC     Seconds between cooling telemetry polls (default: 10)
   --cool-timeout SEC    Max seconds to wait for cooling (default: 360)
-  --strict-cool         Abort if cooling threshold is not reached within --cool-timeout
+  --cool-only           Run smart thermal calibration check and exit (no --arm needed)
+  --strict-cool         Abort if cooling threshold/plateau is not reached within --cool-timeout
   --c1-reps N           Deterministic C1 salt reps (salt 0..N-1, default: 3)
   --c4-reps N           Deterministic C4 salt reps (salt 0..N-1, default: 3)
   --pp-reps N           Deterministic cold PP reps (salt 0..N-1, default: 2)
@@ -76,7 +90,13 @@ while [ $# -gt 0 ]; do
     --model-dir) MODEL_DIR="${2:?missing --model-dir value}"; shift 2 ;;
     --out) OUT_ROOT="${2:?missing --out value}"; shift 2 ;;
     --max-temp) MAX_TEMP_C="${2:?missing --max-temp value}"; shift 2 ;;
+    --node-max-temp) NODE_MAX_TEMPS+=("${2:?missing --node-max-temp value}"); shift 2 ;;
+    --plateau-s) PLATEAU_S="${2:?missing --plateau-s value}"; shift 2 ;;
+    --plateau-max-temp) PLATEAU_MAX_TEMP_C="${2:?missing --plateau-max-temp value}"; shift 2 ;;
+    --plateau-band-c) PLATEAU_BAND_C="${2:?missing --plateau-band-c value}"; shift 2 ;;
+    --cool-poll-s) COOL_POLL_S="${2:?missing --cool-poll-s value}"; shift 2 ;;
     --cool-timeout) COOL_TIMEOUT_S="${2:?missing --cool-timeout value}"; shift 2 ;;
+    --cool-only) COOL_ONLY=1; shift ;;
     --strict-cool) STRICT_COOL=1; shift ;;
     --c1-reps) C1_REPS="${2:?missing --c1-reps value}"; shift 2 ;;
     --c4-reps) C4_REPS="${2:?missing --c4-reps value}"; shift 2 ;;
@@ -92,7 +112,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-if [ "${#ARMS[@]}" -eq 0 ]; then
+if [ "$COOL_ONLY" -ne 1 ] && [ "${#ARMS[@]}" -eq 0 ]; then
   echo "ERROR: at least one --arm LABEL=SRC_DIR:IMAGE[:ENVS] is required" >&2
   usage >&2
   exit 2
@@ -119,6 +139,9 @@ stop_sampler() {
 
 cleanup_all() {
   stop_sampler
+  if [ "$COOL_ONLY" -eq 1 ]; then
+    return 0
+  fi
   for h in "${ALL_HOSTS[@]}"; do
     ssh -n -o BatchMode=yes -o ConnectTimeout=5 "$h" \
       "docker ps -aq --filter 'name=^ml5-' | xargs -r docker rm -f >/dev/null 2>&1 || true" \
@@ -351,48 +374,226 @@ PY
 }
 
 wait_for_cooling() {
-  local max_c="$1" timeout_s="$2" reason="$3"
-  local start_ts now elapsed
-  start_ts=$(date +%s)
-  echo "[$(date -Is)] Cooling gate (${reason}): waiting for ALL 4 GB10s <= ${max_c}C (timeout ${timeout_s}s)..."
-  while true; do
-    local res
-    res=$(python3 - "$max_c" "${ALL_HOSTS[@]}" <<'PY'
-import concurrent.futures, subprocess, sys
-max_c, hosts = float(sys.argv[1]), sys.argv[2:]
-def get_t(h):
-    p = subprocess.run(
-        ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", h,
-         "nvidia-smi --query-gpu=temperature.gpu --format=csv,noheader,nounits"],
-        capture_output=True, text=True, timeout=10,
-    )
-    if p.returncode != 0:
-        return h, None
-    return h, float(p.stdout.strip().splitlines()[0])
-with concurrent.futures.ThreadPoolExecutor(max_workers=len(hosts)) as ex:
-    temps = dict(ex.map(get_t, hosts))
-ok = all(t is not None and t <= max_c for t in temps.values())
-summary = " ".join(f"{h.split('-')[-1]}={t:.0f}C" if t is not None else f"{h.split('-')[-1]}=ERR" for h, t in temps.items())
-print(("OK " if ok else "HOT ") + summary)
-PY
+  local max_c="$1" timeout_s="$2" reason="$3" out_json="${4:-}"
+  local node_spec=""
+  if [ "${#NODE_MAX_TEMPS[@]}" -gt 0 ]; then
+    local IFS=','
+    node_spec="${NODE_MAX_TEMPS[*]}"
+  fi
+  local ts_now
+  ts_now=$(date -Is 2>/dev/null || date -u +"%Y-%m-%dT%H:%M:%SZ")
+  echo "[${ts_now}] Cooling gate (${reason}): target <= ${max_c}C, plateau=${PLATEAU_S}s (dT/dt<=0, <${PLATEAU_MAX_TEMP_C}C, dSwTh==0, band<=${PLATEAU_BAND_C}C, timeout=${timeout_s}s)..."
+  python3 - "$max_c" "$timeout_s" "$PLATEAU_S" "$PLATEAU_MAX_TEMP_C" "$PLATEAU_BAND_C" \
+    "$COOL_POLL_S" "$STRICT_COOL" "$node_spec" "$out_json" "${ALL_HOSTS[@]}" <<'PY'
+import concurrent.futures, json, re, subprocess, sys, time
+
+max_c = float(sys.argv[1])
+timeout_s = float(sys.argv[2])
+plateau_s = float(sys.argv[3])
+plateau_max_c = float(sys.argv[4])
+plateau_band_c = float(sys.argv[5])
+poll_s = float(sys.argv[6])
+strict_cool = sys.argv[7] == "1"
+node_spec = sys.argv[8]
+out_json = sys.argv[9]
+hosts = sys.argv[10:]
+
+def short_name(h):
+    return h.split("-")[-1] if "-" in h else h
+
+targets = {h: max_c for h in hosts}
+if node_spec.strip():
+    for tok in node_spec.split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        if "=" not in tok:
+            raise SystemExit(f"Invalid --node-max-temp entry: {tok!r} (expected host=C)")
+        k, v = tok.split("=", 1)
+        k = k.strip()
+        val = float(v.strip())
+        matched = [h for h in hosts if h == k or short_name(h) == k]
+        if not matched:
+            raise SystemExit(f"Unknown host in --node-max-temp: {k!r}")
+        for h in matched:
+            targets[h] = val
+
+REMOTE_COOL_CMD = (
+    "nvidia-smi --query-gpu=temperature.gpu --format=csv,noheader,nounits; "
+    "echo '---NVSMIQ---'; nvidia-smi -q | grep -iE 'Thermal Slowdown' || true"
 )
-    now=$(date +%s)
-    elapsed=$((now - start_ts))
-    echo "[$(date -Is)] COOL_CHECK (+${elapsed}s): ${res}"
-    if [[ "$res" == OK* ]]; then
-      echo "[$(date -Is)] Cooling gate PASS (${res})"
-      return 0
-    fi
-    if [ "$elapsed" -ge "$timeout_s" ]; then
-      if [ "$STRICT_COOL" -eq 1 ]; then
-        echo "FATAL: Cooling gate failed after ${elapsed}s (${res})" >&2
-        return 1
-      fi
-      echo "WARN: Cooling timeout after ${elapsed}s (${res}); proceeding with thermal telemetry logged." >&2
-      return 0
-    fi
-    sleep 10
-  done
+
+def parse_us(text, label):
+    m = re.search(rf"{re.escape(label)}\s*:\s*([0-9][0-9,\.]*)\s*(us|ms|s)\b", text, re.I)
+    if not m:
+        return None
+    val = float(m.group(1).replace(",", ""))
+    unit = m.group(2).lower()
+    if unit == "ms":
+        return int(round(val * 1000.0))
+    if unit == "s":
+        return int(round(val * 1_000_000.0))
+    return int(round(val))
+
+def parse_active(text, label):
+    m = re.search(rf"{re.escape(label)}\s*:\s*(Active|Not Active)\b", text, re.I)
+    return (m.group(1).lower() == "active") if m else False
+
+def probe(h):
+    try:
+        p = subprocess.run(
+            ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", h, REMOTE_COOL_CMD],
+            capture_output=True, text=True, timeout=15,
+        )
+        if p.returncode != 0:
+            return h, {"ok": False, "error": p.stderr.strip()[:120]}
+        part_t, _, part_q = p.stdout.partition("---NVSMIQ---")
+        t_line = next((ln.strip() for ln in part_t.splitlines() if ln.strip()), "")
+        temp = float(t_line.split(",")[0].strip())
+        return h, {
+            "ok": True,
+            "temp_c": temp,
+            "sw_active": parse_active(part_q, "SW Thermal Slowdown"),
+            "hw_active": parse_active(part_q, "HW Thermal Slowdown"),
+            "sw_us": parse_us(part_q, "SW Thermal Slowdown"),
+            "hw_us": parse_us(part_q, "HW Thermal Slowdown"),
+        }
+    except Exception as exc:
+        return h, {"ok": False, "error": str(exc)[:120]}
+
+start_mono = time.monotonic()
+prev = None
+plateau_start = None
+plateau_ref = None
+plateau_polls = 0
+polls = 0
+
+def write_report(status, elapsed, held, snap, deltas):
+    if not out_json:
+        return
+    final_nodes = {}
+    for h in hosts:
+        rec = dict(snap[h])
+        rec["target_c"] = targets[h]
+        rec["d_sw_us"] = deltas[h][0]
+        rec["d_hw_us"] = deltas[h][1]
+        final_nodes[h] = rec
+    payload = {
+        "reason": status,
+        "elapsed_s": round(elapsed, 2),
+        "plateau_held_s": round(held, 2),
+        "max_temp_c": max_c,
+        "plateau_s": plateau_s,
+        "plateau_max_temp_c": plateau_max_c,
+        "plateau_band_c": plateau_band_c,
+        "node_targets": targets,
+        "polls": polls,
+        "final_nodes": final_nodes,
+    }
+    with open(out_json, "w") as fh:
+        json.dump(payload, fh, indent=2, sort_keys=True)
+
+while True:
+    polls += 1
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(hosts)) as ex:
+        snap = dict(ex.map(probe, hosts))
+    now = time.monotonic()
+    elapsed = now - start_mono
+
+    deltas = {}
+    for h in hosts:
+        cur = snap[h]
+        prv = prev[h] if prev else None
+        if cur.get("ok") and prv and prv.get("ok"):
+            d_sw = (cur["sw_us"] - prv["sw_us"]) if (cur["sw_us"] is not None and prv["sw_us"] is not None) else 0
+            d_hw = (cur["hw_us"] - prv["hw_us"]) if (cur["hw_us"] is not None and prv["hw_us"] is not None) else 0
+        else:
+            d_sw = 0
+            d_hw = 0
+        deltas[h] = (d_sw, d_hw)
+
+    all_ok = all(snap[h].get("ok") for h in hosts)
+    no_throttle = all_ok and all(
+        (not snap[h]["sw_active"]) and (not snap[h]["hw_active"])
+        and deltas[h][0] == 0 and deltas[h][1] == 0
+        for h in hosts
+    )
+    target_ok = no_throttle and all(snap[h]["temp_c"] <= targets[h] for h in hosts)
+
+    # Smart steady-state plateau detector:
+    # Requires all nodes < plateau_max_c (default 74 C), dSwTh == 0 & no active throttle,
+    # dT/dt <= 0 on every node, and any node still above its target to have stabilized
+    # within plateau_band_c (default 1.0 C) for >= plateau_s seconds across >= 2 polls.
+    plateau_held = 0.0
+    plateau_ok = False
+    if plateau_s > 0 and no_throttle and all(snap[h]["temp_c"] < plateau_max_c for h in hosts):
+        rising = (
+            prev is not None
+            and any(prev[h].get("ok") and snap[h]["temp_c"] > prev[h]["temp_c"] for h in hosts)
+        )
+        if rising or plateau_start is None:
+            plateau_start = now
+            plateau_ref = {h: snap[h]["temp_c"] for h in hosts}
+            plateau_polls = 1
+        else:
+            still_cooling = any(
+                snap[h]["temp_c"] > targets[h] and (plateau_ref[h] - snap[h]["temp_c"]) > plateau_band_c
+                for h in hosts
+            )
+            if still_cooling:
+                plateau_start = now
+                plateau_ref = {h: snap[h]["temp_c"] for h in hosts}
+                plateau_polls = 1
+            else:
+                plateau_polls += 1
+                plateau_held = now - plateau_start
+                if plateau_polls >= 2 and plateau_held >= plateau_s:
+                    plateau_ok = True
+    else:
+        plateau_start = None
+        plateau_ref = None
+        plateau_polls = 0
+
+    parts = []
+    for h in hosts:
+        s = short_name(h)
+        cur = snap[h]
+        if not cur.get("ok"):
+            parts.append(f"{s}=ERR")
+            continue
+        dt_s = ""
+        if prev and prev[h].get("ok"):
+            diff = cur["temp_c"] - prev[h]["temp_c"]
+            dt_s = f"({diff:+.0f})"
+        th_s = "!SWTH" if (cur["sw_active"] or deltas[h][0] > 0) else ""
+        if cur["hw_active"] or deltas[h][1] > 0:
+            th_s += "!HWTH"
+        parts.append(f"{s}={cur['temp_c']:.0f}C{dt_s}{th_s}")
+    summary = " ".join(parts)
+    state = "OK_TARGET" if target_ok else ("OK_PLATEAU" if plateau_ok else "HOT")
+    ts_str = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    print(f"[{ts_str}] COOL_CHECK (+{elapsed:.0f}s, plat={plateau_held:.0f}/{plateau_s:.0f}s): {state} {summary}", flush=True)
+
+    if target_ok:
+        write_report("target_temp", elapsed, plateau_held, snap, deltas)
+        print(f"[{ts_str}] Cooling gate PASS (target_temp after +{elapsed:.0f}s): {summary}", flush=True)
+        sys.exit(0)
+    if plateau_ok:
+        write_report("plateau", elapsed, plateau_held, snap, deltas)
+        print(f"[{ts_str}] Cooling gate PASS (plateau after +{elapsed:.0f}s, held={plateau_held:.1f}s < {plateau_max_c:.0f}C, dSwTh=0): {summary}", flush=True)
+        sys.exit(0)
+    if elapsed >= timeout_s:
+        write_report("timeout", elapsed, plateau_held, snap, deltas)
+        if strict_cool:
+            print(f"FATAL: Cooling gate failed after {elapsed:.0f}s ({summary})", file=sys.stderr, flush=True)
+            sys.exit(1)
+        print(f"WARN: Cooling timeout after {elapsed:.0f}s ({summary}); proceeding with thermal telemetry logged.", file=sys.stderr, flush=True)
+        sys.exit(0)
+
+    prev = snap
+    if poll_s > 0:
+        time.sleep(poll_s)
+PY
 }
 
 push_image_all() {
@@ -958,7 +1159,7 @@ run_one_arm_topo() {
   local pack_dir=""
 
   cleanup_all
-  wait_for_cooling "$MAX_TEMP_C" "$COOL_TIMEOUT_S" "${arm_label}/${topo}"
+  wait_for_cooling "$MAX_TEMP_C" "$COOL_TIMEOUT_S" "${arm_label}/${topo}" "$out/${tag}-cool.json"
 
   case "$topo" in
     tp4)
@@ -1055,12 +1256,12 @@ run_one_arm_topo() {
     "$lbl"
 
   # Append merged record into results.jsonl
-  python3 - "$out/${tag}-bench.json" "$out/${tag}-telemetry.json" "$out/${tag}-boot.log" \
+  python3 - "$out/${tag}-bench.json" "$out/${tag}-telemetry.json" "$out/${tag}-cool.json" "$out/${tag}-boot.log" \
     "$out/${tag}-verify.txt" "$out/${tag}-strands.txt" "$JSONL_FILE" \
     "$arm_label" "$topo" "$img" "$env_csv" "$boot_ok" "$boot_s" <<'PY'
 import json, os, re, sys
-(bench_f, tel_f, boot_f, ver_f, str_f, jsonl_f,
- arm, topo, img, env_csv, boot_ok, boot_s) = sys.argv[1:13]
+(bench_f, tel_f, cool_f, boot_f, ver_f, str_f, jsonl_f,
+ arm, topo, img, env_csv, boot_ok, boot_s) = sys.argv[1:14]
 rec = {
     "arm": arm,
     "topo": topo,
@@ -1073,6 +1274,8 @@ if os.path.exists(bench_f):
     rec["bench"] = json.load(open(bench_f))
 if os.path.exists(tel_f):
     rec["telemetry"] = json.load(open(tel_f))
+if os.path.exists(cool_f):
+    rec["cooling"] = json.load(open(cool_f))
 if os.path.exists(boot_f):
     bt = open(boot_f).read()
     m = re.findall(r"(\d+)\s+GiB of it for experts", bt)
@@ -1108,12 +1311,16 @@ rows = [json.loads(ln) for ln in open(jsonl_f) if ln.strip()]
 lines = [
     "# Mistral 5 Flash 422B — Fixed-Prompt Zero-Noise A/B Summary",
     "",
-    "| Topo | Arm | Boot / ExpGiB / Strands | Smoke | C1 Med (`tg` / `ms` @ `t/s`) | C4 Med (`agg` / `ms` @ `t/s`, `k`) | Cold PP (`wall` / `srv`) | 100K Needle | Peak Temp / Min Load SM / dSwTh |",
-    "|---|---|---:|---:|---:|---:|---:|---:|---|",
+    "| Topo | Arm | Boot / ExpGiB / Strands | Cool | Smoke | C1 Med (`tg` / `ms` @ `t/s`) | C4 Med (`agg` / `ms` @ `t/s`, `k`) | Cold PP (`wall` / `srv`) | 100K Needle | Peak Temp / Min Load SM / dSwTh |",
+    "|---|---|---:|---:|---:|---:|---:|---:|---:|---|",
 ]
 for r in rows:
     b = r.get("bench") or {}
     t = (r.get("telemetry") or {}).get("nodes") or {}
+    c = r.get("cooling") or {}
+    cool_s = (
+        f"{c['elapsed_s']:.0f}s/{c['reason'][:4]}" if c.get("reason") else "—"
+    )
     smoke = f"{b['smoke']['passed']}/{b['smoke']['total']}" if b.get("smoke") else "FAIL"
     c1 = b.get("c1_median")
     c1_s = f"{c1['tg_tok_s']:.2f} / {c1['step_ms']:.2f}ms @ {c1['toks_step']:.2f}" if c1 else "—"
@@ -1136,7 +1343,7 @@ for r in rows:
     if r.get("strands_active"):
         meta += f" / {r['strands_active']}"
     lines.append(
-        f"| `{r['topo']}` | `{r['arm']}` | {meta} | {smoke} | {c1_s} | {c4_s} | {pp_s} | {n100_s} | {th_s} |"
+        f"| `{r['topo']}` | `{r['arm']}` | {meta} | {cool_s} | {smoke} | {c1_s} | {c4_s} | {pp_s} | {n100_s} | {th_s} |"
     )
 
 with open(md_f, "w") as fh:
@@ -1144,6 +1351,11 @@ with open(md_f, "w") as fh:
 print("\n".join(lines))
 PY
 }
+
+if [ "$COOL_ONLY" -eq 1 ]; then
+  wait_for_cooling "$MAX_TEMP_C" "$COOL_TIMEOUT_S" "cool-only" "$OUT_ROOT/cool.json"
+  exit $?
+fi
 
 ensure_mounts
 

@@ -2,7 +2,7 @@
   <title>Single-User Decode Throughput on NVIDIA DGX Spark GB10</title>
   <rect x="0.5" y="0.5" width="879" height="467" rx="12" fill="#0d1117" stroke="#30363d"/>
   <text x="28" y="36" font-size="15.5" font-weight="600" fill="#f0f6fc">Single-User Decode on NVIDIA DGX Spark GB10</text>
-  <text x="28" y="56" font-size="12" fill="#8b949e">Same-silicon GB10 (273 GB/s UMA per node) &#183; our cluster capped at 2,000 MHz</text>
+  <text x="28" y="56" font-size="12" fill="#8b949e">Same-silicon GB10 (273 GB/s UMA per node) &#183; fixed-prompt A/B &#183; capped at 2,000 MHz</text>
   <g font-size="11" font-weight="500" fill="#8b949e">
     <rect x="504" y="25" width="10" height="10" rx="2" fill="#10b981"/>
     <text x="520" y="34">This Engine (Native)</text>
@@ -23,11 +23,11 @@
     <text x="28" y="88">NATIVE MXFP4 EXPERTS (4&#215; &amp; 3&#215; GB10)</text>
     <text x="28" y="362">QUANTIZED WEIGHTS (4&#215; GB10 UNCAPPED)</text>
   </g>
-  <rect x="248" y="100" width="417.0" height="20" rx="4" fill="#10b981"/>
+  <rect x="248" y="100" width="396.6" height="20" rx="4" fill="#10b981"/>
   <rect x="248" y="134" width="373.8" height="20" rx="4" fill="#586575"/>
   <rect x="248" y="168" width="345.0" height="20" rx="4" fill="#586575"/>
   <rect x="248" y="202" width="330.0" height="20" rx="4" fill="#586575"/>
-  <rect x="248" y="236" width="271.8" height="20" rx="4" fill="#0d9488"/>
+  <rect x="248" y="236" width="289.8" height="20" rx="4" fill="#0d9488"/>
   <rect x="248" y="270" width="265.2" height="20" rx="4" fill="#586575"/>
   <rect x="248" y="304" width="212.4" height="20" rx="4" fill="#586575"/>
   <g fill="#2b3440" stroke="#484f58" stroke-width="1">
@@ -46,11 +46,11 @@
     <text x="232" y="422.5" fill="#8b949e">getrefined s20 (6-bit)</text>
   </g>
   <g font-size="12" font-weight="500" paint-order="stroke" stroke="#0d1117" stroke-width="6" stroke-linejoin="round">
-    <text x="675" y="114.5"><tspan font-weight="600" fill="#f0f6fc">69.5 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#3fb950">2 GHz cap</tspan></text>
+    <text x="655" y="114.5"><tspan font-weight="600" fill="#f0f6fc">66.1 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#3fb950">2 GHz cap</tspan></text>
     <text x="632" y="148.5" fill="#c9d1d9">62.3 tok/s</text>
     <text x="603" y="182.5" fill="#c9d1d9">57.5 tok/s</text>
     <text x="588" y="216.5" fill="#c9d1d9">55.0 tok/s</text>
-    <text x="530" y="250.5"><tspan font-weight="600" fill="#f0f6fc">45.3 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#3fb950">2-cable / tri</tspan></text>
+    <text x="548" y="250.5"><tspan font-weight="600" fill="#f0f6fc">48.3 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#3fb950">2-cable / tri</tspan></text>
     <text x="523" y="284.5" fill="#c9d1d9">44.2 tok/s</text>
     <text x="470" y="318.5" fill="#c9d1d9">35.4 tok/s</text>
     <text x="726" y="388.5" fill="#8b949e">78.0 tok/s</text>

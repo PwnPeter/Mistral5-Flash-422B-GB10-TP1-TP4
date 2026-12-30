@@ -114,6 +114,7 @@ def library() -> ctypes.CDLL:
         ("ml5_read_calls", u64, [pointer]),
         ("ml5_ring_stats", integer, [pointer, pointer]),
         ("ml5_decode_stats", None, [pointer, pointer]),
+        ("ml5_slru_stats", None, [pointer, pointer]),
         ("ml5_io", integer, [pointer, pointer]),
         ("ml5_buffered", integer, [pointer]),
         ("ml5_drain", None, [pointer]),
@@ -238,6 +239,13 @@ def decode_stats(host):
     """Layer posts, decode bytes requested, cache-drop ranges and the ring window in bytes."""
     data = (ctypes.c_uint64 * 4)()
     library().ml5_decode_stats(host, data)
+    return tuple(data)
+
+
+def slru_stats(host):
+    """Cumulative 8-way SLRU promotions, demotions, scan bypasses, live protected/total slots, enabled."""
+    data = (ctypes.c_uint64 * 6)()
+    library().ml5_slru_stats(host, data)
     return tuple(data)
 
 
@@ -366,6 +374,7 @@ class Pager:
         self.reported, self.totals, self.read_calls = time.monotonic(), (0,) * 5, 0
         self.ring_totals = ring_stats(self.host)
         self.decode_totals = decode_stats(self.host)
+        self.slru_totals = slru_stats(self.host)
         logger.info("%d of %d experts of each layer are resident, %.1f GiB, %d staging lanes",
                     self.slots, store.EXPERTS, self.slots * column / 2**30, len(self.lanes))
         logger.info("Expert store reads: %s", engine(self.host))
@@ -400,6 +409,11 @@ class Pager:
             posts, demand, drops = (a - b for a, b in zip(counters[:3], self.decode_totals[:3], strict=True))
             self.decode_totals = counters
             details = f", decode_layer_posts={posts} decode_bytes={demand} cache_drop_ranges={drops}"
+            sc = slru_stats(self.host)
+            if sc[5]:
+                promo, demo, bypass = (a - b for a, b in zip(sc[:3], self.slru_totals[:3], strict=True))
+                details += f", slru_promo={promo} slru_demo={demo} slru_bypass={bypass} slru_prot={sc[3]}/{sc[4]}"
+            self.slru_totals = sc
             if self.ring_totals:
                 counters = ring_stats(self.host)
                 shared, enters, ns, *pieces = (a - b for a, b in zip(counters, self.ring_totals, strict=True))

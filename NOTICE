@@ -3,8 +3,9 @@ Copyright (c) 2026 PwnPeter
 
 All custom SM 12.1a CUDA kernels, lossless MXFP8/Strands projection encoding,
 resident verification scheduling, switchless TP3 open-chain collectives,
-io_uring / pread native NVMe expert paging, container packaging, benchmarks,
-visual assets, and documentation in this repository are Copyright (c) 2026 PwnPeter.
+8-way SLRU io_uring / pread native NVMe expert paging, container packaging,
+benchmarks, visual assets, and documentation in this repository are
+Copyright (c) 2026 PwnPeter.
 
 Under the Apache License, Version 2.0 (Sections 4(c) and 4(d)), any
 redistribution or derivative work MUST retain this NOTICE file and preserve

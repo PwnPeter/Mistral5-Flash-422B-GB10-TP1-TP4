@@ -28,9 +28,19 @@ __device__ __forceinline__ unsigned stage_update(const Ml5Roce& r, const uint4* 
 #endif
   auto* dst = send_slot(r, seq);
   if (row < r.rows) {
-    for (int p = tid; p < packs; p += 256) {
-      const int i = row * packs + p;
-      dst[i] = r.addend ? local_sum(src[i], r.addend[i]) : src[i];
+    const int base = row * packs;
+    if (r.addend) {
+#pragma unroll 3
+      for (int p = tid; p < packs; p += 256) {
+        const int i = base + p;
+        dst[i] = local_sum(src[i], r.addend[i]);
+      }
+    } else {
+#pragma unroll 3
+      for (int p = tid; p < packs; p += 256) {
+        const int i = base + p;
+        dst[i] = src[i];
+      }
     }
   }
   __syncthreads();

@@ -73,6 +73,14 @@
 #define RING_DEPTH 64           // reads in flight per ring, ML5_PAGER_QD
 #define RINGS 2                 // rings, each with its own thread, ML5_PAGER_RINGS
 #define MAX_RINGS 8
+// Wave 17: 8-way scan-resistant 2-segment SLRU (2 Probationary + 6 Protected per 8-way group).
+#define ML5_SLRU_WAYS 8u
+#define ML5_SLRU_PROB_WAYS 2u
+#define ML5_SLRU_PROT_WAYS 6u
+#define ML5_SLRU_GROUPS (ML5_EXPERTS / ML5_SLRU_WAYS)
+#define ML5_SLRU_REF_BIT  0x01u  // Probationary (T1) reference / warm bit
+#define ML5_SLRU_PROT_BIT 0x04u  // Protected (T2) residency bit (6 of 8 ways)
+#define ML5_SLRU_PREF_BIT 0x08u  // Protected (T2) second-chance recency bit
 
 #ifdef POSIX_FADV_DONTNEED
 struct fadvise_item {
@@ -89,6 +97,10 @@ struct layer {
   uint32_t previous[ML5_EXPERTS / 32];  // one decode step of recency, independent of the persisted profile
   int32_t slot_of[ML5_EXPERTS];  // or -1
   int32_t expert_in[ML5_EXPERTS];
+  uint8_t slru_bits[ML5_EXPERTS];          // per-slot 2-segment SLRU flags (T1 ref / T2 prot & second-chance)
+  uint8_t slru_hand[ML5_SLRU_GROUPS];      // per-8-way-group Clock hand for T2 aging
+  uint8_t slru_group_prot[ML5_SLRU_GROUPS];  // live Protected (T2) count in each 8-way group
+  uint32_t slru_prot_count;                // live Protected (T2) count in this layer
 };
 
 struct job {  // the reads of one decode record or one sorted transaction
@@ -109,11 +121,14 @@ struct piece {
 struct ring;
 
 struct ml5_pager {
-  int file, buffered, slots, steps_buffers, buffers, threads;
+  int file, buffered, layers, slots, steps_buffers, buffers, threads;
   int rings, depth, refused, rings_ready;  // io_uring rings and reads per ring, or 0; the errno that made it fall back
+  int slru_enabled;  // 8-way scan-resistant SLRU policy (ML5_PAGER_SLRU, default 1)
   struct ring* ring;
   atomic_bool use_buffered;
   atomic_uint_fast64_t calls, drops, decode_bytes, decode_posts;
+  atomic_uint_fast64_t slru_promotions, slru_demotions, slru_scan_bypasses;
+  atomic_uint slru_prot_total;
   atomic_uint flying, peak;  // reads in flight now, and at most
   int standalone;  // TP1 has full-width records, twice the size of TP2's
   uint32_t decode_limit_bytes;
@@ -747,27 +762,206 @@ static void dispatch(struct ml5_pager* p, uint32_t start, int spread, int decode
 
 static int is_wanted(const uint32_t* wanted, int expert) { return wanted[expert / 32] >> (expert % 32) & 1; }
 
+static unsigned slru_group_ways(int slots, unsigned group) {
+  const unsigned base = group * ML5_SLRU_WAYS;
+  if (base >= (unsigned)slots) return 0;
+  const unsigned rem = (unsigned)slots - base;
+  return rem < ML5_SLRU_WAYS ? rem : ML5_SLRU_WAYS;
+}
+
+static unsigned slru_group_prot_cap(int slots, unsigned group) {
+  return (slru_group_ways(slots, group) * ML5_SLRU_PROT_WAYS) / ML5_SLRU_WAYS;
+}
+
+static unsigned slru_layer_prot_cap(int slots) {
+  return ((unsigned)slots * ML5_SLRU_PROT_WAYS) / ML5_SLRU_WAYS;
+}
+
+static void slru_set_bits(struct ml5_pager* p, struct layer* l, int slot, uint8_t next) {
+  const uint8_t prev = l->slru_bits[slot];
+  l->slru_bits[slot] = next;
+  const unsigned g = (unsigned)slot / ML5_SLRU_WAYS;
+  const int was_prot = (prev & ML5_SLRU_PROT_BIT) != 0;
+  const int now_prot = (next & ML5_SLRU_PROT_BIT) != 0;
+  if (now_prot && !was_prot) {
+    ++l->slru_group_prot[g];
+    ++l->slru_prot_count;
+    atomic_fetch_add_explicit(&p->slru_prot_total, 1, memory_order_relaxed);
+  } else if (!now_prot && was_prot) {
+    --l->slru_group_prot[g];
+    --l->slru_prot_count;
+    atomic_fetch_sub_explicit(&p->slru_prot_total, 1, memory_order_relaxed);
+  }
+}
+
+// Record a decode hit on a resident slot in its 8-way SLRU group (2 Probationary + 6 Protected).
+// First hit warms Probationary (T1); second hit promotes into Protected (T2), keeping the layer
+// at <= 6/8 Protected (leaving >= 2/8 Probationary) via frequency-guarded Clock demotion.
+static void slru_record_decode_hit(struct ml5_pager* p, struct layer* l, int slot) {
+  if (!p->slru_enabled || slot < 0 || slot >= p->slots) return;
+  const uint8_t cur = l->slru_bits[slot];
+  if (cur & ML5_SLRU_PROT_BIT) {
+    l->slru_bits[slot] = (uint8_t)(cur | ML5_SLRU_PROT_BIT | ML5_SLRU_PREF_BIT | ML5_SLRU_REF_BIT);
+    return;
+  }
+  if (!(cur & ML5_SLRU_REF_BIT)) {
+    l->slru_bits[slot] = ML5_SLRU_REF_BIT;
+    return;
+  }
+  const unsigned g = (unsigned)slot / ML5_SLRU_WAYS;
+  const unsigned base = g * ML5_SLRU_WAYS;
+  const unsigned ways = slru_group_ways(p->slots, g);
+  const unsigned gcap = slru_group_prot_cap(p->slots, g);
+  const unsigned lcap = slru_layer_prot_cap(p->slots);
+  if (!lcap) return;
+  // Promote directly while the layer's 6/8 Protected quota has room, keeping >= 2/8 Probationary.
+  if (l->slru_prot_count < lcap) {
+    slru_set_bits(p, l, slot, ML5_SLRU_PROT_BIT | ML5_SLRU_PREF_BIT | ML5_SLRU_REF_BIT);
+    atomic_fetch_add_explicit(&p->slru_promotions, 1, memory_order_relaxed);
+    return;
+  }
+  // Protected tier is at its 6/8 capacity: first try demoting the coldest Protected way in this
+  // 8-way group (O(8) Clock scan) when this group is at/above its 6-way cap; if none in this
+  // group is colder than the incoming expert, fall back to any over-subscribed group or global
+  // coldest Protected way so slot-index placement never traps a hot expert in Probationary.
+  const int e_in = l->expert_in[slot];
+  int demote_slot = -1;
+  double lowest = INFINITY;
+  int demote_pref = 1;
+  if (l->slru_group_prot[g] >= gcap && gcap > 0) {
+    const unsigned start = l->slru_hand[g] % ways;
+    for (unsigned step = 0; step < ways; ++step) {
+      const int s = (int)(base + (start + step) % ways);
+      if (s == slot || !(l->slru_bits[s] & ML5_SLRU_PROT_BIT)) continue;
+      const int e = l->expert_in[s];
+      if (e < 0) continue;
+      const int pref = (l->slru_bits[s] & ML5_SLRU_PREF_BIT) != 0;
+      const double sc = l->score[e];
+      if (demote_slot < 0 || sc < lowest ||
+          (sc == lowest && (pref < demote_pref || (pref == demote_pref && e > l->expert_in[demote_slot]))))
+        lowest = sc, demote_pref = pref, demote_slot = s;
+    }
+  }
+  if (demote_slot < 0 || (e_in >= 0 && l->score[e_in] < lowest)) {
+    int global_slot = -1;
+    double global_lowest = INFINITY;
+    int global_over = 0;
+    int global_pref = 1;
+    for (int s = 0; s < p->slots; ++s) {
+      if (s == slot || !(l->slru_bits[s] & ML5_SLRU_PROT_BIT)) continue;
+      const int e = l->expert_in[s];
+      if (e < 0) continue;
+      const unsigned sg = (unsigned)s / ML5_SLRU_WAYS;
+      const int over = l->slru_group_prot[sg] > slru_group_prot_cap(p->slots, sg);
+      const int pref = (l->slru_bits[s] & ML5_SLRU_PREF_BIT) != 0;
+      const double sc = l->score[e];
+      if (global_slot < 0 || sc < global_lowest ||
+          (sc == global_lowest && (over > global_over ||
+           (over == global_over && (pref < global_pref || (pref == global_pref && e > l->expert_in[global_slot]))))))
+        global_lowest = sc, global_over = over, global_pref = pref, global_slot = s;
+    }
+    if (global_slot >= 0 && (demote_slot < 0 || global_lowest < lowest))
+      demote_slot = global_slot, lowest = global_lowest;
+  }
+  if (demote_slot >= 0 && e_in >= 0 && l->score[e_in] >= lowest) {
+    const unsigned dg = (unsigned)demote_slot / ML5_SLRU_WAYS;
+    const unsigned dways = slru_group_ways(p->slots, dg);
+    slru_set_bits(p, l, demote_slot, 0);
+    slru_set_bits(p, l, slot, ML5_SLRU_PROT_BIT | ML5_SLRU_PREF_BIT | ML5_SLRU_REF_BIT);
+    l->slru_hand[dg] = (uint8_t)(((unsigned)(demote_slot - (int)(dg * ML5_SLRU_WAYS)) + 1u) % dways);
+    atomic_fetch_add_explicit(&p->slru_demotions, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&p->slru_promotions, 1, memory_order_relaxed);
+  } else if (demote_slot >= 0) {
+    const unsigned dg = (unsigned)demote_slot / ML5_SLRU_WAYS;
+    const unsigned dways = slru_group_ways(p->slots, dg);
+    l->slru_bits[demote_slot] &= (uint8_t)~ML5_SLRU_PREF_BIT;
+    l->slru_hand[dg] = (uint8_t)(((unsigned)(demote_slot - (int)(dg * ML5_SLRU_WAYS)) + 1u) % dways);
+  }
+}
+
 // Puts an expert into a slot of the table. Returns the one that was there, or ML5_EXPERTS.
-static uint32_t place(struct layer* l, int expert, int slot) {
+static uint32_t place(struct ml5_pager* p, struct layer* l, int expert, int slot, uint8_t slru_init) {
   const int before = l->expert_in[slot];
   if (before >= 0) l->slot_of[before] = -1;
   l->expert_in[slot] = expert;
   l->slot_of[expert] = slot;
+  slru_set_bits(p, l, slot, p->slru_enabled ? slru_init : 0);
   return before < 0 ? ML5_EXPERTS : (uint32_t)before;
 }
 
-// The slot with the lowest score, apart from the experts in `keep`. -1 if all are kept.
-static int cheapest_slot(const struct ml5_pager* p, const struct layer* l, const uint32_t* keep) {
+// Choose an eviction victim outside `keep`.
+// When SLRU is enabled:
+//   - protect_t2 == 1 (bulk 25K/100K prefill sweeps): STRICTLY evict only Probationary (T1)
+//     slots so hot Protected (T2) decode experts are NEVER displaced by cold prefill scans.
+//   - protect_t2 == 0 (decode misses / tiny prompts): prefer one-shot Probationary (T1) slots
+//     first (even if prefill gave them a high transient score); fall back to lowest-score unkept
+//     slot across tiers with T1 and non-ref preferred on ties.
+// Among equal-score T1 victims, pick the 8-way group with the fewest Protected ways to keep
+// all 8-way groups balanced (2 Probationary + 6 Protected) and deterministic across ranks.
+static int slru_victim_slot(const struct ml5_pager* p, const struct layer* l, const uint32_t* keep, int protect_t2) {
+  for (int s = 0; s < p->slots; ++s)
+    if (l->expert_in[s] < 0) return s;
+  if (!p->slru_enabled) {
+    int best = -1;
+    double lowest = INFINITY;
+    for (int s = 0; s < p->slots; ++s) {
+      const int e = l->expert_in[s];
+      if (!is_wanted(keep, e) && (best < 0 || l->score[e] < lowest ||
+          (l->score[e] == lowest && e > l->expert_in[best])))
+        lowest = l->score[e], best = s;  // lower expert ID wins equal scores on both ranks
+    }
+    return best;
+  }
   int best = -1;
   double lowest = INFINITY;
+  int best_ref = 1;
+  unsigned best_gprot = ML5_SLRU_WAYS + 1u;
+  if (protect_t2) {
+    for (int s = 0; s < p->slots; ++s) {
+      const int e = l->expert_in[s];
+      if (is_wanted(keep, e) || (l->slru_bits[s] & ML5_SLRU_PROT_BIT)) continue;
+      const double sc = l->score[e];
+      const int ref = (l->slru_bits[s] & ML5_SLRU_REF_BIT) != 0;
+      const unsigned gprot = l->slru_group_prot[(unsigned)s / ML5_SLRU_WAYS];
+      if (best < 0 || sc < lowest ||
+          (sc == lowest && (ref < best_ref ||
+           (ref == best_ref && (gprot < best_gprot || (gprot == best_gprot && e > l->expert_in[best]))))))
+        lowest = sc, best_ref = ref, best_gprot = gprot, best = s;
+    }
+    return best;
+  }
+  // Decode pass 1: evict one-shot Probationary (T1) slots before touching any Protected (T2) expert.
+  const double hot_decode = 1.5 * l->unit;
   for (int s = 0; s < p->slots; ++s) {
     const int e = l->expert_in[s];
-    if (e < 0) return s;
-    if (!is_wanted(keep, e) && (best < 0 || l->score[e] < lowest ||
-        (l->score[e] == lowest && e > l->expert_in[best])))
-      lowest = l->score[e], best = s;  // lower expert ID wins equal scores on both ranks
+    if (is_wanted(keep, e) || (l->slru_bits[s] & ML5_SLRU_PROT_BIT) || l->decode[e] >= hot_decode) continue;
+    const double sc = l->score[e];
+    const int ref = (l->slru_bits[s] & ML5_SLRU_REF_BIT) != 0;
+    const unsigned gprot = l->slru_group_prot[(unsigned)s / ML5_SLRU_WAYS];
+    if (best < 0 || sc < lowest ||
+        (sc == lowest && (ref < best_ref ||
+         (ref == best_ref && (gprot < best_gprot || (gprot == best_gprot && e > l->expert_in[best]))))))
+      lowest = sc, best_ref = ref, best_gprot = gprot, best = s;
+  }
+  if (best >= 0) return best;
+  // Decode pass 2: all unkept slots are multi-hit or Protected; pick lowest score (T1 / !PREF on tie).
+  int best_prot = 1;
+  for (int s = 0; s < p->slots; ++s) {
+    const int e = l->expert_in[s];
+    if (is_wanted(keep, e)) continue;
+    const double sc = l->score[e];
+    const int prot = (l->slru_bits[s] & ML5_SLRU_PROT_BIT) != 0;
+    const int pref = (l->slru_bits[s] & (prot ? ML5_SLRU_PREF_BIT : ML5_SLRU_REF_BIT)) != 0;
+    if (best < 0 || sc < lowest ||
+        (sc == lowest && (prot < best_prot ||
+         (prot == best_prot && (pref < best_ref || (pref == best_ref && e > l->expert_in[best]))))))
+      lowest = sc, best_prot = prot, best_ref = pref, best = s;
   }
   return best;
+}
+
+static int cheapest_slot(const struct ml5_pager* p, const struct layer* l, const uint32_t* keep) {
+  return slru_victim_slot(p, l, keep, 0);
 }
 
 // `steps` more steps make every earlier use worth less.
@@ -796,6 +990,7 @@ static void answer(struct ml5_pager* p, uint32_t number) {
     l->score[e] += l->unit;
     l->decode[e] += l->unit;
     if (l->slot_of[e] < 0) missing[n++] = e;
+    else slru_record_decode_hit(p, l, l->slot_of[e]);
   }
   pthread_mutex_unlock(&p->scores);
   const uint32_t depth = p->decode_buffers;
@@ -824,7 +1019,7 @@ static void answer(struct ml5_pager* p, uint32_t number) {
   }
   for (uint32_t i = 0; i < n; ++i) {
     const int slot = cheapest_slot(p, l, keep);  // at most one slot per requested route
-    m->fill[i] = (struct ml5_fill){missing[i], place(l, missing[i], slot), (uint32_t)slot, i % depth};
+    m->fill[i] = (struct ml5_fill){missing[i], place(p, l, missing[i], slot, ML5_SLRU_REF_BIT), (uint32_t)slot, i % depth};
   }
   atomic_fetch_add(&p->uses[0], uses);
   atomic_fetch_add(&p->misses[0], n);
@@ -904,7 +1099,7 @@ struct ml5_pager* ml5_open(const char* path, int layers, int slots, struct ml5_m
   }
   p->buffered = buffered;
   atomic_init(&p->use_buffered, file < 0);
-  p->file = file, p->slots = slots, p->steps_buffers = steps_buffers, p->buffers = buffers, p->threads = threads;
+  p->file = file, p->layers = layers, p->slots = slots, p->steps_buffers = steps_buffers, p->buffers = buffers, p->threads = threads;
   p->mailbox = mailbox, p->staging = staging, p->stride = stride;
   p->layer = calloc(layers, sizeof *p->layer);
   p->job = calloc(buffers, sizeof *p->job);
@@ -917,13 +1112,19 @@ struct ml5_pager* ml5_open(const char* path, int layers, int slots, struct ml5_m
     return NULL;
   }
   const int decode_mib = setting("ML5_PAGER_DECODE_MIB", -2, 0, 512);
-  if (decode_mib == -1) {
+  const int slru = setting("ML5_PAGER_SLRU", 1, 0, 1);
+  if (decode_mib == -1 || slru == -1) {
     free(p->layer), free(p->job), free(p->loaded), free(p);
     close(buffered);
     if (file >= 0) close(file);
     errno = EINVAL;
     return NULL;
   }
+  p->slru_enabled = slru;
+  atomic_init(&p->slru_promotions, 0);
+  atomic_init(&p->slru_demotions, 0);
+  atomic_init(&p->slru_scan_bypasses, 0);
+  atomic_init(&p->slru_prot_total, 0);
   p->standalone = setting("ML5_PAGER_STEP_TOKENS", 12, 8, 12) == 8;
   // Opus W11 did not put a second 24 MiB ceiling on the full-width
   // single-drive reader. SQ depth and staging still bound the flight.
@@ -989,20 +1190,57 @@ void ml5_lend_lanes(struct ml5_pager* p) {
 }
 
 // Adds a layer whose experts have been used as `score` says, and fills `resident` with those that
-// belong in the slots: the most used first. The caller then reads them into place.
+// belong in the slots: the most used first. Warm-start profiles seed the 6/8 Protected (T2) ways
+// across every 8-way SLRU group while leaving 2/8 Probationary (T1) ways for cold scans.
 void ml5_add_layer(struct ml5_pager* p, int layer, uint64_t offset, uint64_t bytes, const double* score, int32_t* resident) {
   struct layer* l = &p->layer[layer];
   if (!bytes || bytes > p->stride || bytes % 4096 || offset % 4096) abort();
   l->offset = offset, l->bytes = bytes, l->unit = 1;
   memcpy(l->score, score, sizeof l->score);
   memcpy(l->decode, score, sizeof l->decode);  // warm-start evidence ages with the profile
+  memset(l->slru_bits, 0, sizeof l->slru_bits);
+  memset(l->slru_hand, 0, sizeof l->slru_hand);
+  memset(l->slru_group_prot, 0, sizeof l->slru_group_prot);
+  l->slru_prot_count = 0;
   for (int e = 0; e < ML5_EXPERTS; ++e) l->slot_of[e] = l->expert_in[e] = -1;
-  for (int s = 0; s < p->slots; ++s) {
+  int32_t top[ML5_EXPERTS] = {0};
+  uint8_t picked[ML5_EXPERTS] = {0};
+  for (int i = 0; i < p->slots; ++i) {
     int best = -1;
     for (int e = 0; e < ML5_EXPERTS; ++e)
-      if (l->slot_of[e] < 0 && (best < 0 || score[e] > score[best])) best = e;
-    place(l, best, s);
-    resident[s] = best;
+      if (!picked[e] && (best < 0 || score[e] > score[best])) best = e;
+    picked[best] = 1;
+    top[i] = best;
+  }
+  const int warm = p->slru_enabled && score[top[0]] > 0;
+  if (!warm) {
+    for (int s = 0; s < p->slots; ++s) {
+      place(p, l, top[s], s, 0);
+      resident[s] = top[s];
+    }
+    return;
+  }
+  // Place top warm experts into Protected ways (0..gcap-1) of every 8-way group first,
+  // then remaining residents into Probationary ways (gcap..ways-1).
+  const unsigned ngroups = ((unsigned)p->slots + ML5_SLRU_WAYS - 1u) / ML5_SLRU_WAYS;
+  int cursor = 0;
+  for (unsigned g = 0; g < ngroups; ++g) {
+    const unsigned base = g * ML5_SLRU_WAYS, gcap = slru_group_prot_cap(p->slots, g);
+    for (unsigned w = 0; w < gcap && cursor < p->slots; ++w) {
+      const int s = (int)(base + w), e = top[cursor++];
+      const uint8_t bits = score[e] > 0 ? (ML5_SLRU_PROT_BIT | ML5_SLRU_PREF_BIT | ML5_SLRU_REF_BIT) : 0;
+      place(p, l, e, s, bits);
+      resident[s] = e;
+    }
+  }
+  for (unsigned g = 0; g < ngroups; ++g) {
+    const unsigned base = g * ML5_SLRU_WAYS, ways = slru_group_ways(p->slots, g);
+    const unsigned gcap = slru_group_prot_cap(p->slots, g);
+    for (unsigned w = gcap; w < ways && cursor < p->slots; ++w) {
+      const int s = (int)(base + w), e = top[cursor++];
+      place(p, l, e, s, score[e] > 0 ? ML5_SLRU_REF_BIT : 0);
+      resident[s] = e;
+    }
   }
 }
 
@@ -1036,6 +1274,17 @@ void ml5_decode_stats(struct ml5_pager* p, uint64_t* stats) {
   stats[1] = atomic_load(&p->decode_bytes);
   stats[2] = atomic_load(&p->drops);
   stats[3] = p->decode_limit_bytes;
+}
+
+// Aggregate 8-way SLRU counters only (zero route IDs or prompts):
+// [promotions, demotions, scan_bypasses, protected_slots, total_slots, enabled].
+void ml5_slru_stats(struct ml5_pager* p, uint64_t* stats) {
+  stats[0] = atomic_load_explicit(&p->slru_promotions, memory_order_relaxed);
+  stats[1] = atomic_load_explicit(&p->slru_demotions, memory_order_relaxed);
+  stats[2] = atomic_load_explicit(&p->slru_scan_bypasses, memory_order_relaxed);
+  stats[3] = atomic_load_explicit(&p->slru_prot_total, memory_order_relaxed);
+  stats[4] = (uint64_t)p->layers * (uint64_t)p->slots;
+  stats[5] = (uint64_t)p->slru_enabled;
 }
 
 // Aggregate only, no request or route data. Time includes waiting for the
@@ -1114,13 +1363,20 @@ int ml5_plan(struct ml5_pager* p, int layer, int tokens, const int64_t* uses, in
     l->score[e] += l->unit * credit * fmin(1, STEP_TOKENS * (uses[e] - background) / tokens);
   }
   pthread_mutex_unlock(&p->scores);
+  const int protect_t2 = bulk && p->slru_enabled;
   while (slots) {  // DBO collects history but retains the entire resident set
     int best = -1;
     for (int e = 0; e < ML5_EXPERTS; ++e)
       if (uses[e] >= minimum && l->slot_of[e] < 0 && (best < 0 || l->score[e] > l->score[best])) best = e;
-    const int slot = best < 0 ? -1 : cheapest_slot(p, l, fresh);
-    if (slot < 0 || l->score[l->expert_in[slot]] >= l->score[best]) break;
-    evicted[n] = (int32_t)place(l, best, slot);
+    const int slot = best < 0 ? -1 : slru_victim_slot(p, l, fresh, protect_t2);
+    if (slot < 0) {
+      if (best >= 0 && protect_t2)
+        atomic_fetch_add_explicit(&p->slru_scan_bypasses, 1, memory_order_relaxed);
+      break;
+    }
+    if (l->score[l->expert_in[slot]] >= l->score[best]) break;
+    // Prefill promotions always enter Probationary (T1), never Protected (T2).
+    evicted[n] = (int32_t)place(p, l, best, slot, ML5_SLRU_REF_BIT);
     experts[n] = best, slots[n++] = slot;
     fresh[best / 32] |= 1u << best % 32;
   }

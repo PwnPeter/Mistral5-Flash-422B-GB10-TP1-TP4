@@ -81,13 +81,26 @@ __device__ __forceinline__ uint4 pack(const float (&x)[kLanes]) {
   return make_uint4(w[0], w[1], w[2], w[3]);
 }
 
+// Native SM121a BF16x2 RNE addition: bit-identical to widen-add-round (zero double rounding
+// because BF16 has 8 significand bits vs FP32's 24) in 4 instructions instead of 20.
+__device__ __forceinline__ uint32_t bf16x2_add(uint32_t a, uint32_t b) {
+#ifdef ML5_CPU_SHIM
+  const float lo = __uint_as_float(a << 16) + __uint_as_float(b << 16);
+  const float hi = __uint_as_float(a & 0xffff0000u) + __uint_as_float(b & 0xffff0000u);
+  const __nv_bfloat162 pair = __floats2bfloat162_rn(lo, hi);
+  uint32_t out;
+  __builtin_memcpy(&out, &pair, sizeof(out));
+  return out;
+#else
+  uint32_t out;
+  asm("add.rn.bf16x2 %0, %1, %2;" : "=r"(out) : "r"(a), "r"(b));
+  return out;
+#endif
+}
+
 __device__ __forceinline__ uint4 local_sum(uint4 a, uint4 b) {
-  float x[kLanes], y[kLanes];
-  unpack(a, x);
-  unpack(b, y);
-#pragma unroll
-  for (int i = 0; i < kLanes; ++i) x[i] += y[i];
-  return pack(x);
+  return make_uint4(bf16x2_add(a.x, b.x), bf16x2_add(a.y, b.y),
+                    bf16x2_add(a.z, b.z), bf16x2_add(a.w, b.w));
 }
 
 __device__ __forceinline__ float warp_sum(float v) {
@@ -101,6 +114,14 @@ __device__ __forceinline__ float sigmoid(float x) { return 1.0f / (1.0f + expf(-
 __device__ __forceinline__ void prefetch_l1(const void* addr) {
 #ifndef ML5_CPU_SHIM
   asm volatile("prefetch.global.L1 [%0];" :: "l"(addr));
+#else
+  (void)addr;
+#endif
+}
+
+__device__ __forceinline__ void prefetch_l2(const void* addr) {
+#ifndef ML5_CPU_SHIM
+  asm volatile("prefetch.global.L2 [%0];" :: "l"(addr));
 #else
   (void)addr;
 #endif
@@ -149,16 +170,30 @@ __global__ void wide_write_read_rms_norm(const Ml5WideArgs a) {
           if (token >= a.roce.rows) reinterpret_cast<unsigned*>(a.scales[r])[i] = 0;
         }
     // Hide LPDDR5X latency of residual streams and optional extra_update behind RoCE flight.
-    // At larger M the side-stream projections already compete for L1.
-    if (live && a.roce.rows <= 4) {
+    // M <= 4 prefetches into L1; M = 5..16 (C4) prefetches into L2 so side-stream projections
+    // keep L1 free while streams still land hot in L2 before peer flags flip.
+    if (live) {
+      if (a.roce.rows <= 4) {
 #pragma unroll
-      for (int c = 0; c < kMaxChunks; ++c) {
-        const int p = tid + c * kThreads;
-        if (p < a.packs) {
+        for (int c = 0; c < kMaxChunks; ++c) {
+          const int p = tid + c * kThreads;
+          if (p < a.packs) {
 #pragma unroll
-          for (int s = 0; s < kStreams; ++s)
-            prefetch_l1(&a.streams[row * a.streams_stride + s * a.packs + p]);
-          if (a.extra_update) prefetch_l1(&a.extra_update[row * a.extra_stride + p]);
+            for (int s = 0; s < kStreams; ++s)
+              prefetch_l1(&a.streams[row * a.streams_stride + s * a.packs + p]);
+            if (a.extra_update) prefetch_l1(&a.extra_update[row * a.extra_stride + p]);
+          }
+        }
+      } else {
+#pragma unroll
+        for (int c = 0; c < kMaxChunks; ++c) {
+          const int p = tid + c * kThreads;
+          if (p < a.packs) {
+#pragma unroll
+            for (int s = 0; s < kStreams; ++s)
+              prefetch_l2(&a.streams[row * a.streams_stride + s * a.packs + p]);
+            if (a.extra_update) prefetch_l2(&a.extra_update[row * a.extra_stride + p]);
+          }
         }
       }
     }
