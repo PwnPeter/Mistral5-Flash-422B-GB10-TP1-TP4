@@ -1,19 +1,19 @@
 --- a/ml5_pager.c
 +++ b/ml5_pager_tp2.c
-@@ -98,4 +98,6 @@
+@@ -101,4 +101,6 @@
    double decode[ML5_EXPERTS];  // prompt traffic alone cannot enter the protected set
    uint32_t previous[ML5_EXPERTS / 32];  // one decode step of recency, independent of the persisted profile
 +  uint32_t recent[4][ML5_EXPERTS / 32];
 +  unsigned head;
    int32_t slot_of[ML5_EXPERTS];  // or -1
    int32_t expert_in[ML5_EXPERTS];
-@@ -994,4 +996,5 @@
+@@ -1020,4 +1022,5 @@
  
  #include "prestage.h"
 +#include "tp2_recency.h"
  
  static void answer(struct ml5_pager* p, uint32_t number) {
-@@ -1005,11 +1008,13 @@
+@@ -1031,11 +1034,13 @@
    pthread_mutex_lock(&p->scores);
    age(l, 1);
 -  for (int e = 0; e < ML5_EXPERTS; ++e) {
@@ -34,7 +34,7 @@
 +    }
    }
    pthread_mutex_unlock(&p->scores);
-@@ -1035,16 +1040,13 @@
+@@ -1061,16 +1066,13 @@
      else pthread_mutex_unlock(&p->lock);
    }
 -  // A stale frequency profile can cycle the same few cold slots
@@ -57,7 +57,7 @@
 +    m->fill[i] = (struct ml5_fill){missing[i], old, (uint32_t)slot, buffer[i]};
    }
    atomic_fetch_add(&p->uses[0], uses);
-@@ -1411,4 +1413,9 @@
+@@ -1454,4 +1456,9 @@
      experts[n] = best, slots[n++] = slot;
      fresh[best / 32] |= 1u << best % 32;
 +  }

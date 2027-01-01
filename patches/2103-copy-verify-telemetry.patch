@@ -1,0 +1,12 @@
+# Track CopySuffix verification counts separately from MTP acceptance telemetry.
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -2931,6 +2931,8 @@
+                 if self.depth_controller is not None and not output_is_stale:
+                     if req_id not in (scheduler_output.ml5_copy_windows or ()):  # copies say nothing about MTP
+                         self.depth_controller.observe(num_verified, num_accepted, req_id)
++                    else:
++                        self.depth_controller.observe_copy(num_verified, num_accepted)
+                     if self.depth_controller.boundaries:
+                         for tid in generated_token_ids:
+                             if tid in self.depth_controller.boundaries:

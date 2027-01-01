@@ -52,11 +52,19 @@ Adapted sources:
   from christopherowen/spark-ds41f (Apache-2.0); wide-residual kernel shape
   adapted from ericlewis/spark-nemochonk (Apache-2.0).
 - csrc/ml5_ring_kernels.cu, ml5_spark/copy_verify.py, ml5_spark/argmax.py,
-  and ml5_spark/depth.py (context-aware scan prior): adapted from
-  MiaAI-Lab/NemoChonk-Engine at 0febf4b3 / 7d656719 (Apache-2.0) —
-  K<=6 fused multi-lane copy-verify planner & 8-slot GDP conv ring (PR #64),
-  context-aware MTP depth scaling (PR #74), and 8*T-byte inline RDMA argmax
-  reduction.
+  and ml5_spark/depth.py (context-aware scan prior and CopySuffix/MTP
+  telemetry separation): adapted from MiaAI-Lab/NemoChonk-Engine at
+  0febf4b3 / 7d656719 / f8a78fa1 (Apache-2.0) — K<=6 fused multi-lane
+  copy-verify planner & 8-slot GDP conv ring (PR #64), context-aware MTP
+  depth scaling (PR #74), 8*T-byte inline RDMA argmax reduction, and
+  copy-proposal telemetry isolation (#116).
+- patches/2101-row-distributed-sparse-attention.patch and
+  patches/2102-rejection-empty-residual.patch: row-distributed sparse
+  attention for SP-residual long-context prefill and empty-residual target
+  support fallback (vLLM PR #74688), adapted from
+  getrefined/nemochonk-flash-4x-dgx-spark at 8a37fe5 (Apache-2.0).
+- csrc/ml5_pager.c (tiered idle-wait backoff): design informed by
+  PlusTen-AI/Mistral-5-Flash-TP2 at 2ca82d56 (Apache-2.0).
 - third_party/sparknet/sparknet/oneshot/_host_numa.py: CU_MEM_LOCATION_TYPE_HOST_NUMA
   RDMA collective buffer allocation adapted from tu95/sparking at b3d2ecf7
   (MIT License, Copyright (c) 2026 Andy Shu; full MIT notice preserved in

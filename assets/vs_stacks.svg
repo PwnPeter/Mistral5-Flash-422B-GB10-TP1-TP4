@@ -28,18 +28,18 @@
     <text x="28" y="454">QUANTIZED WEIGHTS (4&#215; GB10 UNCAPPED)</text>
   </g>
   <!-- Scale: x0=256, 4.30 px per tok/s (0..120 -> 256..772) -->
-  <rect x="256" y="120" width="479.0" height="20" rx="4" fill="#3fb950"/>
-  <rect x="256" y="154" width="288.5" height="20" rx="4" fill="#3fb950"/>
+  <rect x="256" y="120" width="482.5" height="20" rx="4" fill="#3fb950"/>
+  <rect x="256" y="154" width="310.0" height="20" rx="4" fill="#3fb950"/>
   <rect x="256" y="188" width="267.9" height="20" rx="4" fill="#6e7681"/>
   <rect x="256" y="222" width="247.3" height="20" rx="4" fill="#6e7681"/>
   <rect x="256" y="256" width="236.5" height="20" rx="4" fill="#6e7681"/>
-  <rect x="256" y="290" width="219.3" height="20" rx="4" fill="#58a6ff"/>
+  <rect x="256" y="290" width="224.9" height="20" rx="4" fill="#58a6ff"/>
   <rect x="256" y="324" width="190.1" height="20" rx="4" fill="#6e7681"/>
   <rect x="256" y="358" width="152.2" height="20" rx="4" fill="#6e7681"/>
-  <rect x="256" y="392" width="110.1" height="20" rx="4" fill="#58a6ff"/>
+  <rect x="256" y="392" width="97.2" height="20" rx="4" fill="#58a6ff"/>
   <g fill="#2b3440" stroke="#484f58" stroke-width="1">
-    <rect x="256" y="466" width="335.4" height="20" rx="4"/>
-    <rect x="256" y="500" width="313.9" height="20" rx="4"/>
+    <rect x="256" y="466" width="344.0" height="20" rx="4"/>
+    <rect x="256" y="500" width="335.4" height="20" rx="4"/>
   </g>
   <g font-size="12" font-weight="500" text-anchor="end">
     <text x="242" y="134.5" fill="#f0f6fc">This Engine (TP4 &#183; Code K&#8804;6)</text>
@@ -51,21 +51,21 @@
     <text x="242" y="338.5" fill="#c9d1d9">BKF-Gitty vLLM (4&#215; GB10)</text>
     <text x="242" y="372.5" fill="#c9d1d9">JordiPosthumus (3&#215; GB10)</text>
     <text x="242" y="406.5" fill="#f0f6fc">This Engine (TP2 &#183; SSD)</text>
-    <text x="242" y="480.5" fill="#8b949e">MiaAI-Lab FITQ2 (3.5-bit)</text>
-    <text x="242" y="514.5" fill="#8b949e">getrefined s20 (6-bit)</text>
+    <text x="242" y="480.5" fill="#8b949e">getrefined s23 (6-bit, switch)</text>
+    <text x="242" y="514.5" fill="#8b949e">MiaAI-Lab FITQ2 (3.5-bit)</text>
   </g>
   <g font-size="11.5" font-weight="500" paint-order="stroke" stroke="#0d1117" stroke-width="6" stroke-linejoin="round">
-    <text x="744" y="134.5"><tspan font-weight="600" fill="#f0f6fc">111.4</tspan><tspan dx="4" fill="#3fb950">tok/s</tspan></text>
-    <text x="554" y="168.5"><tspan font-weight="600" fill="#f0f6fc">67.1 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#3fb950">peak 72.6 &#183; 2 GHz</tspan></text>
+    <text x="748" y="134.5"><tspan font-weight="600" fill="#f0f6fc">112.2</tspan><tspan dx="4" fill="#3fb950">tok/s</tspan></text>
+    <text x="575" y="168.5"><tspan font-weight="600" fill="#f0f6fc">72.1 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#3fb950">peak 72.9 &#183; 2 GHz</tspan></text>
     <text x="533" y="202.5" fill="#c9d1d9">62.3 tok/s</text>
     <text x="513" y="236.5" fill="#c9d1d9">57.5 tok/s</text>
     <text x="502" y="270.5" fill="#c9d1d9">55.0 tok/s</text>
-    <text x="485" y="304.5"><tspan font-weight="600" fill="#f0f6fc">51.0 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#58a6ff">code 54.5 &#183; 2 GHz</tspan></text>
+    <text x="490" y="304.5"><tspan font-weight="600" fill="#f0f6fc">52.3 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#58a6ff">code 66.3 &#183; 2 GHz</tspan></text>
     <text x="456" y="338.5" fill="#c9d1d9">44.2 tok/s</text>
     <text x="418" y="372.5" fill="#c9d1d9">35.4 tok/s</text>
-    <text x="376" y="406.5"><tspan font-weight="600" fill="#f0f6fc">25.6 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#58a6ff">peak 27.0 &#183; pread</tspan></text>
-    <text x="601" y="480.5" fill="#8b949e">78.0 tok/s</text>
-    <text x="580" y="514.5" fill="#8b949e">73.0 tok/s</text>
+    <text x="362" y="406.5"><tspan font-weight="600" fill="#f0f6fc">22.6 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#58a6ff">peak 27.6 &#183; pread</tspan></text>
+    <text x="609" y="480.5" fill="#8b949e">80.0 tok/s</text>
+    <text x="601" y="514.5" fill="#8b949e">78.0 tok/s</text>
   </g>
   <g font-size="11" fill="#6e7681" text-anchor="middle">
     <text x="256" y="542">0</text>

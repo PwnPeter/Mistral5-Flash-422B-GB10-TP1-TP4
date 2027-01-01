@@ -74,7 +74,7 @@ class Geometry(unittest.TestCase):
               mock.patch.object(torch.cuda, "Stream"), mock.patch.object(torch.cuda, "Event"),
               mock.patch.object(B12xMxfp8LinearKernel, "is_supported", return_value=(True, None))):
             models = [fixture.spark.build(config, peers, 0, device="meta", draft=draft) for draft in (False, True)]
-        linears, gates = [], set()
+        linears, prefill_only, gates = [], [], set()
         for model in models:
             for layer in model.modules():
                 if getattr(layer, "_ml5_gdp_candidate", False):
@@ -85,8 +85,11 @@ class Geometry(unittest.TestCase):
                     n, k = weight.shape
                     scales = torch.empty((1, n, k // 32), device="meta", dtype=torch.uint8)
                     layer.b12x_mxfp8_packed_weight = Weight(Rows(weight, scales, scales.clone()), n, k)
-                    linears.append(layer)
-        self.assertEqual((len(gates), len(linears)), (40, 276))
+                    if getattr(layer, "_ml5_prefill_only", False):
+                        prefill_only.append(layer)
+                    else:
+                        linears.append(layer)
+        self.assertEqual((len(gates), len(linears), len(prefill_only)), (40, 276, 24))
         forms = warmup._linear_shapes(models)
         self.assertEqual(sum("compact" in f for f in forms.values()), 4)
         return models, linears, gates, env

@@ -308,7 +308,8 @@ def node_environment(nodes, node, *, reference=False, kv_gib=None, paged_tp3=Fal
                         "VLLM_ML5_FUSE_ROCE": "1", "VLLM_ML5_FUSE_MIXER": "1", "VLLM_ML5_BF12_PROJECTIONS": "1",
                         "VLLM_ML5_SP_RESIDUAL": "2048", "VLLM_ML5_SP_MXFP8_AG": "1",
                         "VLLM_ML5_ORDER_PREFILL": "1", "ML5_STRANDS_MIB": str(strands_mib),
-                        "VLLM_ML5_SP_MXFP8_GDP_AG": "1", "VLLM_ML5_SP_MXFP8_QKV_AG": "1", "VLLM_ML5_STRANDS": "1"}
+                        "VLLM_ML5_SP_MXFP8_GDP_AG": "1", "VLLM_ML5_SP_MXFP8_QKV_AG": "1",
+                        "VLLM_ML5_ROW_ATTENTION": "1", "VLLM_ML5_STRANDS": "1"}
     environment |= {"VLLM_ML5_DEPTH_COST": str(DEPTH_COST[len(nodes)]), "ML5_MIN_FREE_GIB": str(GUARD_GIB[len(nodes)])}
     return ENVIRONMENT | {"VLLM_HOST_IP": node["management_ip"]} | environment | node.get("nccl", {})
 
@@ -591,6 +592,9 @@ def rank_command(nodes, node, args):
     ]
     if getattr(args, "pure_bf16_trunk", False):
         environment |= BF16
+        if tp == 3 and "VLLM_ML5_ROW_ATTENTION" in environment:
+            # TP3 pure-BF16 trunk runs with a 2 GiB guard; avoid adding 2.1 GiB of BF16 full-head copies by default.
+            environment["VLLM_ML5_ROW_ATTENTION"] = "0"
     fixed = getattr(args, "mtp", None)
     if args.reference:
         environment |= REFERENCE

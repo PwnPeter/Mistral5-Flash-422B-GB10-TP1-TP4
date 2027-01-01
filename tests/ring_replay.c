@@ -31,11 +31,22 @@ int main(int argc, char** argv) {
     atomic_store(&p->bytes_read, 0);
     atomic_store(&p->use_buffered, 0);
     p->decode_limit_bytes = 32;
+    p->prefill_limit_bytes = 0;
     p->queue[0] = ops[0].piece;
     atomic_store(&p->decode_inflight_bytes, host ? 0 : 11);
-    assert(!decode_capped(p, 5));
-    assert(decode_capped(p, 6) == !host);
-    assert(decode_capped(p, 32) == !host);
+    atomic_store(&p->prefill_inflight_bytes, 0);
+    assert(!piece_capped(p, 5, 0));
+    assert(piece_capped(p, 6, 0) == !host);
+    assert(piece_capped(p, 32, 0) == !host);
+    if (host) {
+      p->prefill_limit_bytes = 32;
+      atomic_store(&p->prefill_inflight_bytes, 11);
+      assert(!piece_capped(p, 0, 5));
+      assert(piece_capped(p, 0, 6));
+      assert(piece_capped(p, 0, 32));
+      p->prefill_limit_bytes = 0;
+      atomic_store(&p->prefill_inflight_bytes, 0);
+    }
     atomic_store(&p->decode_inflight_bytes, host ? 0 : 32);
     ring_prepare(p, &r, 0);
     ring_prepare(p, &r, 1);

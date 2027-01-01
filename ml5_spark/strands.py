@@ -416,7 +416,7 @@ def prepare(models, group):
             if getattr(layer, "_ml5_qkv_gather", None) is not None:
                 overlapped.add(id(layer.qkv_proj))
             w = getattr(layer, "b12x_mxfp8_packed_weight", None)
-            if w is None or hasattr(layer, "_ml5_strands") or id(layer) in seen:
+            if w is None or hasattr(layer, "_ml5_strands") or getattr(layer, "_ml5_prefill_only", False) or id(layer) in seen:
                 continue
             seen.add(id(layer))
             n, k = w.out_features, w.in_features

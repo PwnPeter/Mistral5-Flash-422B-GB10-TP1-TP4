@@ -59,7 +59,8 @@ class TP3StrandsZeroStarvation(unittest.TestCase):
                     n, k = weight.shape
                     scales = torch.empty((1, n, k // 32), device="meta", dtype=torch.uint8)
                     layer.b12x_mxfp8_packed_weight = Weight(Rows(weight, scales, scales.clone()), n, k)
-                    linears.append(layer)
+                    if not getattr(layer, "_ml5_prefill_only", False):
+                        linears.append(layer)
         return nodes, models, linears, overlapped
 
     def test_tp3_tight_585_mib_and_zero_budget_keep_all_276_strands(self):

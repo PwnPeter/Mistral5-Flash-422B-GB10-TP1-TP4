@@ -18,8 +18,12 @@ SERIES = [line for line in (ROOT / "patches/series").read_text().splitlines() if
 class PatchTest(unittest.TestCase):
     def test_series_applies_cleanly(self):
         site, log = patch_run()  # which fails if the command does
-        self.assertGreaterEqual(log.count("patching file"), len(SERIES))
-        self.assertNotRegex(log, "(?i)fuzz|offset|reject|reversed|ignored")
+        lines = log.splitlines()
+        self.assertGreaterEqual(len(lines), len(SERIES))
+        for line in lines:
+            self.assertRegex(line, r"^patching file '?[^']+'?$")
+        extra = "\n".join(line for line in lines if not line.startswith("patching file "))
+        self.assertNotRegex(extra, "(?i)fuzz|offset|reject|reversed|ignored")
         self.assertEqual([*site.rglob("*.rej"), *site.rglob("*.orig")], [])
 
     def test_series_names_every_patch_once(self):

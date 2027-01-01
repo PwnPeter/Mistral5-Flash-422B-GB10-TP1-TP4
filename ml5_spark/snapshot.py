@@ -39,7 +39,8 @@ THREADS = int(os.environ.get("ML5_SNAPSHOT_THREADS", "8"))
 EVICT_S = 2
 # What decides the format the trunk is converted to. Other settings may change freely.
 WEIGHT_SETTINGS = ("VLLM_ML5_TRUNK", "VLLM_ML5_GDP", "VLLM_ML5_LATENT",
-                   "VLLM_ML5_LATENT_UP", "VLLM_ML5_LATENT_DOWN", "VLLM_ML5_LATENT_UP_SHARD")
+                   "VLLM_ML5_LATENT_UP", "VLLM_ML5_LATENT_DOWN", "VLLM_ML5_LATENT_UP_SHARD",
+                   "VLLM_ML5_ROW_ATTENTION")
 Tensors = Mapping[str, torch.Tensor]
 
 

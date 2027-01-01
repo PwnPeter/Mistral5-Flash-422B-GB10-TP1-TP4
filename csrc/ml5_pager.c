@@ -67,9 +67,12 @@
 #endif
 #define BULK_BYTES (8u * PIECE_BYTES)  // contiguous boot/prompt runs
 #define DECODE_INFLIGHT_PIECES 24u     // paired, ordered decode window (24 MiB on GB10)
+#define PREFILL_INFLIGHT_MIB 96u       // bounded io_uring prefill window for dynamic ring work-stealing
 #define QUEUE 8192u             // a power of two
 #define FADVISE_QUEUE 2048u     // bounded async POSIX_FADV_DONTNEED queue (power of two)
-#define SPIN_NS 100000000ull    // how long the thread polls before it begins to sleep in between
+#define SPIN_NS 20000000ull           // 20 ms hot spin across active decode layers/steps
+#define IDLE_WARM_NS 200000000ull     // 200 ms warm backoff (50 us sleep)
+#define IDLE_COOL_NS 2000000000ull    // 2 s cool backoff (250 us sleep), then 1 ms deep idle
 #define RING_DEPTH 64           // reads in flight per ring, ML5_PAGER_QD
 #define RINGS 2                 // rings, each with its own thread, ML5_PAGER_RINGS
 #define MAX_RINGS 8
@@ -139,8 +142,8 @@ struct ml5_pager {
   atomic_uint slru_prot_total;
   atomic_uint flying, peak;  // reads in flight now, and at most
   int standalone;  // TP1 has full-width records, twice the size of TP2's
-  uint32_t decode_limit_bytes;
-  atomic_uint decode_inflight_bytes, queued;
+  uint32_t decode_limit_bytes, prefill_limit_bytes;
+  atomic_uint decode_inflight_bytes, prefill_inflight_bytes, queued;
   char* staging;
   uint64_t stride;
   struct ml5_mailbox* mailbox;
@@ -344,7 +347,7 @@ struct ring {
   struct ml5_pager* pager;
   int fd, init_state, init_errno;
   unsigned req_entries, entries, busy;  // busy: ops that are prepared or in flight
-  uint32_t last_decode_done;
+  uint32_t last_decode_done, last_prefill_done;
   unsigned *sq_head, *sq_tail, *sq_mask, *sq_array, *cq_head, *cq_tail, *cq_mask;
   struct io_uring_sqe* sqes;
   struct io_uring_cqe* cqes;
@@ -484,7 +487,7 @@ static int ring_works(struct ring* r, int file, char* to) {
 // Completes what the drive has answered. Returns whether a host waiter has to be woken.
 static int ring_reap(struct ml5_pager* p, struct ring* r) {
   int wake = 0;
-  uint32_t done_decode = 0;
+  uint32_t done_decode = 0, done_prefill = 0;
   unsigned head = *r->cq_head;
   const unsigned tail = __atomic_load_n(r->cq_tail, __ATOMIC_ACQUIRE);
   for (; head != tail; ++head) {
@@ -522,7 +525,8 @@ static int ring_reap(struct ml5_pager* p, struct ring* r) {
       ring_prepare(p, r, index);
       continue;
     }
-    if (!op->piece.job->notify) done_decode += op->piece.bytes;
+    if (op->piece.job->notify) done_prefill += op->piece.bytes;
+    else done_decode += op->piece.bytes;
     wake |= finish_piece(p, &op->piece);
     op->piece.job = NULL;
     r->free_ops[r->free_count++] = index;
@@ -530,19 +534,28 @@ static int ring_reap(struct ml5_pager* p, struct ring* r) {
   }
   __atomic_store_n(r->cq_head, head, __ATOMIC_RELEASE);
   r->last_decode_done = done_decode;
+  r->last_prefill_done = done_prefill;
   if (done_decode && p->decode_limit_bytes)
     atomic_fetch_sub_explicit(&p->decode_inflight_bytes, done_decode, memory_order_release);
+  if (done_prefill && p->prefill_limit_bytes)
+    atomic_fetch_sub_explicit(&p->prefill_inflight_bytes, done_prefill, memory_order_release);
   return wake;
 }
 
-// Called under the FIFO mutex with a nonempty queue. Include the next
-// piece: the short tail of a record can leave fractional MiB of credit.
-static int decode_capped(const struct ml5_pager* p, uint32_t claimed) {
-  if (!p->decode_limit_bytes || p->closing) return 0;
+// Called under the FIFO mutex with a nonempty queue. Include the next piece.
+// Always admit at least one piece when nothing of that class is in flight or claimed,
+// so a single piece larger than a manual cap can never deadlock.
+static int piece_capped(const struct ml5_pager* p, uint32_t claimed_decode, uint32_t claimed_prefill) {
+  if (p->closing) return 0;
   const struct piece* next = &p->queue[p->head % QUEUE];
-  if (next->job->notify) return 0;
+  if (next->job->notify) {
+    if (!p->prefill_limit_bytes) return 0;
+    const uint64_t inflight = atomic_load_explicit(&p->prefill_inflight_bytes, memory_order_acquire);
+    return (inflight + claimed_prefill > 0) && (inflight + claimed_prefill + next->bytes > p->prefill_limit_bytes);
+  }
+  if (!p->decode_limit_bytes) return 0;
   const uint64_t inflight = atomic_load_explicit(&p->decode_inflight_bytes, memory_order_acquire);
-  return inflight + claimed + next->bytes > p->decode_limit_bytes;
+  return (inflight + claimed_decode > 0) && (inflight + claimed_decode + next->bytes > p->decode_limit_bytes);
 }
 
 static void* ring_pieces(void* arg) {
@@ -567,8 +580,8 @@ static void* ring_pieces(void* arg) {
       pthread_cond_broadcast(&p->done);
       wake = 0;
     }
-    if (p->head != p->tail && p->sleeping && !decode_capped(p, 0)) pthread_cond_signal(&p->work);
-    while (!p->closing && !r->busy && (p->head == p->tail || decode_capped(p, 0))) {
+    if (p->head != p->tail && p->sleeping && !piece_capped(p, 0, 0)) pthread_cond_signal(&p->work);
+    while (!p->closing && !r->busy && (p->head == p->tail || piece_capped(p, 0, 0))) {
       ++p->sleeping;
       pthread_cond_wait(&p->work, &p->lock);
       --p->sleeping;
@@ -578,18 +591,23 @@ static void* ring_pieces(void* arg) {
     // queue mutex. Only completions can decrease the outstanding byte
     // count during this claim. Publish both counters once per batch.
     unsigned taken = 0, before = r->free_count;
-    uint32_t claimed = 0;
+    uint32_t claimed_decode = 0, claimed_prefill = 0;
     const unsigned limit = p->claim ? p->claim : r->entries;
     while (p->head != p->tail && r->free_count && taken < limit) {
       const struct piece* next = &p->queue[p->head % QUEUE];
-      if (decode_capped(p, claimed)) break;
+      if (piece_capped(p, claimed_decode, claimed_prefill)) break;
       const uint32_t index = r->free_ops[--r->free_count];
       r->ops[index] = (struct op){*next, 0};
-      if (p->decode_limit_bytes && !next->job->notify) claimed += next->bytes;
+      if (next->job->notify) {
+        if (p->prefill_limit_bytes) claimed_prefill += next->bytes;
+      } else if (p->decode_limit_bytes) {
+        claimed_decode += next->bytes;
+      }
       ++p->head;
       ++taken;
     }
-    if (claimed) atomic_fetch_add_explicit(&p->decode_inflight_bytes, claimed, memory_order_relaxed);
+    if (claimed_decode) atomic_fetch_add_explicit(&p->decode_inflight_bytes, claimed_decode, memory_order_relaxed);
+    if (claimed_prefill) atomic_fetch_add_explicit(&p->prefill_inflight_bytes, claimed_prefill, memory_order_relaxed);
     if (taken) atomic_fetch_sub_explicit(&p->queued, taken, memory_order_relaxed);
     if (!taken && !r->busy) continue;
     pthread_mutex_unlock(&p->lock);
@@ -623,7 +641,8 @@ static void* ring_pieces(void* arg) {
       }
       wake = ring_reap(p, r);
       if (wake || !r->busy) break;
-      if (atomic_load_explicit(&p->queued, memory_order_relaxed) && (r->free_count || r->last_decode_done)) break;
+      if (atomic_load_explicit(&p->queued, memory_order_relaxed) &&
+          (r->free_count || r->last_decode_done || r->last_prefill_done)) break;
     }
     pthread_mutex_lock(&p->lock);
   }
@@ -767,6 +786,12 @@ static void dispatch(struct ml5_pager* p, uint32_t start, int spread, int decode
       if (claim > share) claim = share ? share : 1;
     } else if (decode && p->standalone) {
       claim = (unsigned)p->depth;  // one SQ per issuer, as in Opus W11
+    } else if (!decode && p->prefill_limit_bytes) {
+      // Bound bulk prefill in-flight bytes per ring so large 64-expert waves
+      // avoid NVMe queue saturation and retain dynamic work-stealing across rings.
+      const uint32_t bytes = p->queue[p->head % QUEUE].bytes;
+      const uint32_t share = bytes ? p->prefill_limit_bytes / workers / bytes : 1;
+      if (claim > share) claim = share ? share : 1;
     }
     p->claim = claim;
     if (workers > 1) atomic_fetch_add_explicit(&p->shared_bursts, 1, memory_order_relaxed);
@@ -1083,8 +1108,15 @@ static void* serve(void* arg) {
     for (uint32_t polls = 1; atomic_load_explicit(word(&p->mailbox->asked), memory_order_acquire) != number; ++polls) {
       if (p->closing) return NULL;
       if (polls % 1024) continue;
-      if (!since) since = now_ns();
-      if (now_ns() - since > SPIN_NS) pause_ns(50000);
+      const uint64_t now = now_ns();
+      if (!since) since = now;
+      const uint64_t idle = now - since;
+      if (idle <= SPIN_NS) continue;
+      const int active_io = atomic_load_explicit(&p->queued, memory_order_relaxed) != 0 ||
+                            atomic_load_explicit(&p->flying, memory_order_relaxed) != 0;
+      if (active_io || idle <= IDLE_WARM_NS) pause_ns(50000);
+      else if (idle <= IDLE_COOL_NS) pause_ns(250000);
+      else pause_ns(1000000);
     }
     answer(p, number);
   }
@@ -1147,8 +1179,9 @@ struct ml5_pager* ml5_open(const char* path, int layers, int slots, struct ml5_m
     return NULL;
   }
   const int decode_mib = setting("ML5_PAGER_DECODE_MIB", -2, 0, 512);
+  const int prefill_mib = setting("ML5_PAGER_PREFILL_MIB", PREFILL_INFLIGHT_MIB, 0, 1024);
   const int slru = setting("ML5_PAGER_SLRU", 1, 0, 1);
-  if (decode_mib == -1 || slru == -1) {
+  if (decode_mib == -1 || prefill_mib == -1 || slru == -1) {
     free(p->layer), free(p->job), free(p->loaded), free(p);
     close(buffered);
     if (file >= 0) close(file);
@@ -1165,7 +1198,9 @@ struct ml5_pager* ml5_open(const char* path, int layers, int slots, struct ml5_m
   // single-drive reader. SQ depth and staging still bound the flight.
   const uint32_t window = p->standalone ? 0 : DECODE_INFLIGHT_PIECES * PIECE_BYTES;
   p->decode_limit_bytes = decode_mib == -2 ? window : ((uint32_t)decode_mib << 20);
+  p->prefill_limit_bytes = (uint32_t)prefill_mib << 20;
   atomic_init(&p->decode_inflight_bytes, 0);
+  atomic_init(&p->prefill_inflight_bytes, 0);
   atomic_init(&p->queued, 0);
   pthread_mutex_init(&p->lock, NULL);
   pthread_mutex_init(&p->scores, NULL);

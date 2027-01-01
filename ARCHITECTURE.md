@@ -19,7 +19,7 @@ cluster coordinator invokes `launch.sh --local` once on each selected host. Rank
 
 ## 2. What runs
 
-The build recipe retains `ml5-spark:latest` as its compatibility tag. It applies 93 patches with zero fuzz, including 62 local patches. The pinned ring-s8 sources supply the trunk and expert kernels. Patches 0701, 0702, 0703 and 0705 retain warmup, ordered scoring, long prompt admission and paged prefill. Wave 10 adds 1301–1303 to the Wave 9 series.
+The build recipe retains `ml5-spark:latest` as its compatibility tag. It applies 96 patches with zero fuzz, including 65 local patches. The pinned ring-s8 sources supply the trunk and expert kernels. Patches 0701, 0702, 0703 and 0705 retain warmup, ordered scoring, long prompt admission and paged prefill. Wave 10 adds 1301–1303 to the Wave 9 series.
 
 | Patch | Responsibility |
 |---|---|
@@ -60,6 +60,9 @@ The build recipe retains `ml5-spark:latest` as its compatibility tag. It applies
 | 2003 | Unlock TP4 `K<=6` copy-verify (incl. `B==1`, graph-capped, stale-copy safe, non-polluting depth EMA), deterministic shortlist draft sampling skipping 262K vocab cache on greedy `temp=0`, and deterministic `depth.py` lane trim tie-breaks |
 | 2004 | Batch-invariant `M=1..8` decode parity: ordered MoE (`deterministic_output`), 16-split GB10 sparse MQA through `M=8`, `ll_bf16` dotprod router/GDP fallbacks through `M=8` (including TP3 `N=48`), and TP1 GDP Strands split guard |
 | 2005 | Single-writer deterministic `tiny_decode` (`fc1_ktg=1`, `fc2_ktg=1`, FP32 per-route partials in `micro_intermediate` tail reduced in fixed router order) across `M=1..8` on TP4, TP3, and TP2-paged (including `-1` absent routes) |
+| 2101 | Row-distributed sparse attention (`VLLM_ML5_ROW_ATTENTION=1`) for SP-residual pure long-context prefill across all heads with full KV/index cache updates, exact sliced causal bounds (`query_tail`), and zero output reduce-scatter |
+| 2102 | Empty-residual target-support fallback in speculative rejection resampling (upstream vLLM PR #74688) |
+| 2103 | Separate aggregate-only CopySuffix vs MTP verification telemetry without altering adaptive depth EMAs |
 
 Device code lives in `csrc/ml5_strands.cu`, `csrc/wide_roce.cuh` and `csrc/ml5_sm121.cu`. The selectors, activation buffers and checkpoint readers live in `ml5_spark`.
 

@@ -95,3 +95,6 @@ patches/2002-zero-lazy-warns.patch
 patches/2003-copy-verify-and-det-draft.patch
 patches/2004-batch-invariant-parity.patch
 patches/2005-deterministic-tiny-decode.patch
+patches/2101-row-distributed-sparse-attention.patch
+patches/2102-rejection-empty-residual.patch
+patches/2103-copy-verify-telemetry.patch

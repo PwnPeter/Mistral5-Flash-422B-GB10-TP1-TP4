@@ -37,7 +37,8 @@ def build_rank(rank):
                 n, k = weight.shape
                 scales = torch.empty((1, n, k // 32), device="meta", dtype=torch.uint8)
                 layer.b12x_mxfp8_packed_weight = fixture.Weight(fixture.Rows(weight, scales, scales.clone()), n, k)
-                linears.append(layer)
+                if not getattr(layer, "_ml5_prefill_only", False):
+                    linears.append(layer)
     return models, linears
 
 

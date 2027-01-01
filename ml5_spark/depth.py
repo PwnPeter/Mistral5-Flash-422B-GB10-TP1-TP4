@@ -92,6 +92,18 @@ def resolve_think_boundaries(tokenizer=None, model_path: str | Path | None = Non
 
 
 @dataclass
+class CopyVerifyTelemetry:
+    """Aggregate-only counters separating CopySuffix verification from MTP drafting."""
+
+    copy_proposed_steps: int = 0
+    copy_proposed_tokens: int = 0
+    copy_accepted_tokens: int = 0
+    mtp_verified_steps: int = 0
+    mtp_verified_tokens: int = 0
+    mtp_accepted_tokens: int = 0
+
+
+@dataclass
 class _Acceptance:
     first: float = 0.72
     again: float = 0.56
@@ -143,6 +155,7 @@ class DepthController(_Acceptance):
         self._pending_choice: dict[int, tuple[int, int]] = {}
         self.steps = 0  # finished, for exploring; kept across batches like the prices
         self.boundaries: dict[int, bool] = {}
+        self.telemetry = CopyVerifyTelemetry()
         self.new_batch()
 
     def new_batch(self) -> None:
@@ -159,6 +172,34 @@ class DepthController(_Acceptance):
         super().observe(num_drafted, num_accepted, _MEMORY)
         if request in self.lanes:
             self.lanes[request].observe(num_drafted, num_accepted, 12)
+        if num_drafted > 0:
+            self.telemetry.mtp_verified_steps += 1
+            self.telemetry.mtp_verified_tokens += num_drafted
+            self.telemetry.mtp_accepted_tokens += max(0, min(num_accepted, num_drafted))
+
+    def observe_copy(self, num_proposed: int, num_accepted: int) -> None:
+        """Record CopySuffix verification separately without altering MTP acceptance EMAs."""
+        if num_proposed > 0:
+            self.telemetry.copy_proposed_steps += 1
+            self.telemetry.copy_proposed_tokens += num_proposed
+            self.telemetry.copy_accepted_tokens += max(0, min(num_accepted, num_proposed))
+
+    def telemetry_snapshot(self) -> dict[str, int | float]:
+        t = self.telemetry
+        return {
+            "copy_proposed_steps": t.copy_proposed_steps,
+            "copy_proposed_tokens": t.copy_proposed_tokens,
+            "copy_accepted_tokens": t.copy_accepted_tokens,
+            "copy_acceptance_rate": (
+                t.copy_accepted_tokens / t.copy_proposed_tokens if t.copy_proposed_tokens else 0.0
+            ),
+            "mtp_verified_steps": t.mtp_verified_steps,
+            "mtp_verified_tokens": t.mtp_verified_tokens,
+            "mtp_accepted_tokens": t.mtp_accepted_tokens,
+            "mtp_acceptance_rate": (
+                t.mtp_accepted_tokens / t.mtp_verified_tokens if t.mtp_verified_tokens else 0.0
+            ),
+        }
 
     def on_regime_shift(self, request: str | None, *, in_reasoning: bool) -> None:
         """Fast regime adaptation across `[THINK]` / `[/THINK]` boundaries.
