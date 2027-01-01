@@ -1,0 +1,88 @@
+Wave 20. Match the single-row reduction order through an eight-row decode graph.
+
+For Flash, grouped M16 alone still scatters into a shared BF16 output. Use
+b12x's ordered plan for both the capacity query and the actual launch. This
+trades slice parallelism for a single writer per route and a fixed FP32 top-k
+sum. The BF16 route buffer holds 10 * 1536 * 2 bytes per token per rank.
+
+At M=6..8 the GB10 sparse split and merge now use eight extra CTAs per head
+group per token for the split phase and 8 * (256 + 2) * 4 extra scratch bytes
+per head per token. Keep the existing policy above the verification window.
+The uncompressed BF16 router and GDP fallbacks avoid the six-way split at
+M=5..8. Existing warmup covers these four additional dot-product variants.
+
+--- a/vllm/model_executor/layers/fused_moe/b12x.py
++++ b/vllm/model_executor/layers/fused_moe/b12x.py
+@@ -42,8 +42,18 @@
+
+
+ def _ordered(rows: int) -> bool:
+-    # Keep all decode graphs (up to 16 users x 4 rows) on the normal plan.
++    # Scoring and short prompts also need fixed-size chunks.
+     return score_in_order.get() or (_ORDER_PREFILL and 64 < rows < 2048)
++
++
++def _ordered_decode(tokens: int, quant_mode: str, activation: MoEActivation) -> bool:
++    # Tiny decode atomically accumulates both FC1 and FC2. Grouped alone
++    # still scatters to BF16, so use the ordered per-route plan even at M=1.
++    return (
++        tokens <= 8
++        and quant_mode == "w4a8_mx"
++        and activation == MoEActivation.CLAMPED_RELU2_NO_MUL
++    )
+
+
+ _B12X_MOE_MODES: dict[
+@@ -753,6 +763,7 @@
+         fused_moe = _require_b12x_fused_moe()
+
+         prepared = self._prepared() if prepared is None else prepared
++        fixed_order = fixed_order or _ordered_decode(tokens, self._quant_mode, activation)
+         key = (
+             max(int(tokens), 1),
+             int(topk),
+@@ -864,7 +875,9 @@
+                 swiglu_limit=limit,
+                 swiglu_alpha=alpha,
+                 swiglu_beta=beta,
+-                deterministic_output=fixed_order or None,
++                deterministic_output=(
++                    fixed_order or _ordered_decode(tokens, self._quant_mode, activation) or None
++                ),
+                 **_clamp_options(
+                     activation, self.moe_config.activation_clamped_relu2_limit
+                 ),
+--- a/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa_triton.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa_triton.py
+@@ -733,6 +733,11 @@
+ def _choose_num_kv_splits(
+     num_tokens: int, num_head_groups: int, index_topk: int, sm_count: int
+ ) -> int:
++    # Match the single-row online softmax tree through the padded K=6 graph.
++    if (
++        sm_count == 48 and index_topk == 2048 and num_head_groups == 1 and 1 <= num_tokens <= 8
++    ):
++        num_tokens = 1
+     baseline = num_tokens * num_head_groups
+     if baseline <= 0 or index_topk <= _MIN_TOPK_PER_SPLIT:
+         return 1
+--- a/vllm/model_executor/kernels/linear/cute_dsl/ll_bf16.py
++++ b/vllm/model_executor/kernels/linear/cute_dsl/ll_bf16.py
+@@ -116,7 +116,16 @@
+         self, *, M: int, K: int, N: int, output_dtype: torch.dtype = torch.float32
+     ) -> CompileKey:
++        from vllm.platforms import current_platform
++
+         tuned_bs, tuned_splitk = _arch_tuned_configs()
+-        if M <= _DEFAULT_DOTPROD_MAX_M or K < 2048:
++        # Keep the AR dot-product order for the ML5 router and GDP fallbacks.
++        ml5_decode = (
++            K == 5632
++            and N in (40, 48, 56, 80, 160, 512)
++            and _DEFAULT_DOTPROD_MAX_M < M <= 8
++            and current_platform.is_device_capability(121)
++        )
++        if M <= _DEFAULT_DOTPROD_MAX_M or K < 2048 or ml5_decode:
+             bs = tuned_bs.get((K, N), {}).get(M, _DEFAULT_DOTPROD_BS)
+             return self.CompileKey(
+                 backend="dotprod", M=M, K=K, bs=bs, output_dtype=output_dtype

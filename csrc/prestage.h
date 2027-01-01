@@ -82,9 +82,46 @@ static int take_guess(struct ml5_pager* p, int layer, int expert, _Atomic uint32
   return -1;
 }
 
-// What request `number` guesses for the next one. Its own guesses are all taken or dropped.
-static void guess(struct ml5_pager* p, const struct ml5_mailbox* m, uint32_t number) {
-  if (!p->guesses || m->guess_layer >= (uint32_t)p->layers) return;
+// What request `number` guesses for the next one, from a stack snapshot taken before m->answered.
+// Rank missing candidates by descending heat score (tie-break: lower expert ID) so C4 truncation
+// (>24 missing guesses) and NVMe reader order both prioritize the highest-probability experts first.
+static void guess_from(struct ml5_pager* p, uint32_t guess_layer, const uint32_t* guessed, uint32_t number) {
+  if (!p->guesses || guess_layer >= (uint32_t)p->layers) return;
+  if (p->guess_pause) {
+    --p->guess_pause;
+    atomic_store_explicit(&p->guess_stats[3], 1, memory_order_relaxed);
+    return;
+  }
+  const struct layer* l = &p->layer[guess_layer];
+  int32_t cands[ML5_EXPERTS];
+  int ncands = 0;
+  for (int w = 0; w < ML5_EXPERTS / 32; ++w) {
+    for (uint32_t bits = guessed[w]; bits; bits &= bits - 1) {
+      const int e = w * 32 + __builtin_ctz(bits);
+      if (l->slot_of[e] < 0) cands[ncands++] = e;
+    }
+  }
+  if (ncands > 1) {
+    double sc[ML5_EXPERTS];
+    // Never nest p->scores inside p->lock: snapshot scores first under p->scores alone.
+    pthread_mutex_lock(&p->scores);
+    for (int k = 0; k < ncands; ++k) sc[k] = l->score[cands[k]];
+    pthread_mutex_unlock(&p->scores);
+    const int limit = ncands < p->guesses ? ncands : p->guesses;
+    for (int a = 0; a < limit; ++a) {
+      int best = a;
+      for (int b = a + 1; b < ncands; ++b) {
+        if (sc[b] > sc[best] || (sc[b] == sc[best] && cands[b] < cands[best])) best = b;
+      }
+      if (best != a) {
+        const int32_t te = cands[a];
+        cands[a] = cands[best], cands[best] = te;
+        const double ts = sc[a];
+        sc[a] = sc[best], sc[best] = ts;
+      }
+    }
+    ncands = limit;
+  }
   pthread_mutex_lock(&p->lock);
   if (p->guess_begun >= GUESS_TRIAL) {
     if (p->guess_used * GUESS_WORTH < p->guess_begun) p->guess_pause = GUESS_PAUSE;
@@ -96,11 +133,10 @@ static void guess(struct ml5_pager* p, const struct ml5_mailbox* m, uint32_t num
     pthread_mutex_unlock(&p->lock);
     return;
   }
-  p->guess_layer = (int)m->guess_layer;
-  const struct layer* l = &p->layer[p->guess_layer];
+  p->guess_layer = (int)guess_layer;
   int i = 0;
-  for (int e = 0; e < ML5_EXPERTS; ++e) {
-    if (!is_wanted(m->guessed, e) || l->slot_of[e] >= 0) continue;
+  for (int k = 0; k < ncands; ++k) {
+    const int e = cands[k];
     // The GPU may still be copying what this request took. One that was dropped may still be read.
     while (i < p->guesses && (p->guess[i].taken == number || atomic_load_explicit(&p->job[ML5_FILLS + i].left, memory_order_acquire) > 1)) ++i;
     if (i == p->guesses) break;
@@ -114,8 +150,11 @@ static void guess(struct ml5_pager* p, const struct ml5_mailbox* m, uint32_t num
   pthread_mutex_unlock(&p->lock);
 }
 
+void ml5_drain(struct ml5_pager* p);
+
 // A prompt's second lane covers these buffers. No request can guess before its first decode step.
 static void end_guesses(struct ml5_pager* p) {
+  ml5_drain(p);
   pthread_mutex_lock(&p->lock);
   for (int i = 0; i < p->guesses; ++i) drop_guess(p, i);
   while (p->guessing) {

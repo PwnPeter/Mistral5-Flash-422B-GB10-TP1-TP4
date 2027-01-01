@@ -90,3 +90,8 @@ patches/1701-verify-projections.patch
 patches/1801-w17-c4-overlap-and-handoff.patch
 patches/1901-w18-unified-consolidation.patch
 patches/1902-w18-copy-suffix.patch
+patches/2001-ring-argmax-and-copy-verify.patch
+patches/2002-zero-lazy-warns.patch
+patches/2003-copy-verify-and-det-draft.patch
+patches/2004-batch-invariant-parity.patch
+patches/2005-deterministic-tiny-decode.patch

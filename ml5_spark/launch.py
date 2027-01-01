@@ -114,6 +114,10 @@ SPECULATION = {
 # experts of a layer: one node may not have room for many more. A longer CUDA graph could not wait for the drive.
 STEP_TOKENS = {1: 8, 2: 12}
 DRAFTS = {4: [[1, 15, 3], [16, 16, 2]], 3: [[1, 8, 3]], 2: [[1, 3, 3], [4, 4, 2]], 1: [[1, 2, 3], [3, 4, 1]]}
+# Four Sparks check up to six drafts copied from the text itself (ml5_spark/copy_verify.py); MTP still drafts DRAFTS.
+# Every request reserves recurrent states for each, so on fewer Sparks this would cost a prompt: TP3 and TP2 would
+# no longer hold four of 97K tokens, TP1 four of 6.5K, and TP3's larger blocks would end its prefill overlap.
+VERIFY_TOKENS = 6
 # The scheduler refines these priors using completed steps of the same concurrency.
 # TP2: 0.20 (Wave 0, Opus W1) drafted 1.68 per step for 2.17 tokens at 137.6 ms; 0.17 (Astra W1) drafted 2.17 for 2.21 at 148.2 ms.
 DEPTH_COST = {4: 0.12, 3: 0.14, 2: 0.2, 1: 0.27}
@@ -595,6 +599,8 @@ def rank_command(nodes, node, args):
         speculation = SPECULATION.copy()
         if fixed is None:
             speculation["num_speculative_tokens_per_batch_size"] = DRAFTS[2 if stream else profile]
+            if profile == 4:
+                speculation["num_speculative_tokens"] = VERIFY_TOKENS
         else:
             environment["VLLM_ML5_ADAPTIVE_DEPTH"] = "0"
             speculation["num_speculative_tokens"] = fixed

@@ -1,0 +1,284 @@
+Wave 20: copied drafts are checked only within the captured graphs and leave MTP's
+acceptance history alone, and MTP drafts are sampled from the rescored shortlist itself.
+A greedy request takes its best candidate, the lowest id on a tie, and skips the pass
+over the 262,144-wide draft logits cache, which only a sampled request's verifier reads.
+
+--- a/vllm/models/mistral/mistral_large5/nvidia/mtp.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/mtp.py
+@@ -396,19 +396,23 @@
+     ) -> torch.Tensor:
+         return self.model(input_ids, positions, hidden_states, inputs_embeds)
+ 
++    def compute_draft_shortlist(
++        self, hidden_states: torch.Tensor, dtype: torch.dtype
++    ) -> tuple[torch.Tensor, torch.Tensor] | None:
++        """Token ids and logits of all that can be drafted, or None if the whole
++        vocabulary can."""
++        from ml5_spark import draft
++
++        if not draft.rescores(self.lm_head, hidden_states, self.logits_processor):
++            return None
++        processor = self.logits_processor
++        packet = draft.draft_packet(self.lm_head, hidden_states, processor)
++        return draft.scaled(packet, dtype, processor.scale)
++
+     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+         from ml5_spark import draft
+ 
+-        if (
+-            hasattr(self.lm_head, "_ml5_native")
+-            and os.environ.get("VLLM_ML5_MTP_DRAFT_LMHEAD_BITS") == "2"
+-            and draft.RESCORE_TOPK > 0
+-            and getattr(self.lm_head, "bias", None) is None
+-            and (native := self.lm_head._ml5_native()) is not None
+-            and hasattr(native, "_bf12_csr_weight")
+-            and (draft.MAX_ROWS <= 0 or len(hidden_states) <= draft.MAX_ROWS)
+-            and self.logits_processor.soft_cap is None
+-        ):
++        if draft.rescores(self.lm_head, hidden_states, self.logits_processor):
+             return draft.draft_logits(self.lm_head, hidden_states, self.logits_processor)
+         return self.logits_processor(self.lm_head, hidden_states)
+ 
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -952,7 +952,9 @@
+                 and not spec.enable_adaptive_verification and self.parallel_config.pipeline_parallel_size == 1):
+             copy_windows = copy_verify.copy_windows(
+                 self.running, self.num_spec_tokens, self.max_model_len,
+-                min(token_budget, input_budget - len(self.running) * draft_slots),
++                # A longer step would leave the captured graphs.
++                min(token_budget, input_budget - len(self.running) * draft_slots,
++                    self.vllm_config.compilation_config.max_prefill_cudagraph_capture_tokens or copy_verify.MAX_ROWS),
+                 self.depth_controller.trim if self.depth_controller else (),
+             )
+         # First, schedule the RUNNING requests.
+@@ -2927,7 +2929,8 @@
+                 num_sampled = self.num_sampled_tokens_per_step
+                 num_accepted = max(len(generated_token_ids) - num_sampled, 0)
+                 if self.depth_controller is not None and not output_is_stale:
+-                    self.depth_controller.observe(num_verified, num_accepted, req_id)
++                    if req_id not in (scheduler_output.ml5_copy_windows or ()):  # copies say nothing about MTP
++                        self.depth_controller.observe(num_verified, num_accepted, req_id)
+                     if self.depth_controller.boundaries:
+                         for tid in generated_token_ids:
+                             if tid in self.depth_controller.boundaries:
+--- a/vllm/v1/worker/gpu/sample/gumbel.py
++++ b/vllm/v1/worker/gpu/sample/gumbel.py
+@@ -487,3 +487,144 @@
+         PADDED_NUM_BLOCKS=triton.next_power_of_2(num_blocks),
+     )
+     return sampled
++
++
++# More than any token id.
++_NO_TOKEN = tl.constexpr(1 << 30)
++
++
++@triton.jit
++def _shortlist_background_kernel(
++    cache_ptr,
++    cache_stride_0,
++    cache_stride_1,
++    cache_col_ptr,
++    cache_row_mapping_ptr,
++    idx_mapping_ptr,
++    temp_ptr,
++    vocab_size,
++    BLOCK_SIZE: tl.constexpr,
++):
++    """What a sampled request's verifier reads for tokens outside the shortlist."""
++    req_state_idx = tl.load(idx_mapping_ptr + tl.program_id(0)).to(tl.int64)
++    temp = tl.load(temp_ptr + req_state_idx, mask=req_state_idx >= 0, other=0.0)
++    row = draft_logits_row(req_state_idx, cache_row_mapping_ptr)
++    if temp == 0.0 or row < 0:
++        # The verifier of a greedy request never reads its draft logits.
++        return
++    block = tl.program_id(1) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
++    offset = row * cache_stride_0 + tl.load(cache_col_ptr) * cache_stride_1
++    # As in ml5_spark/draft.py: far below any logit, and exact in BF16.
++    background = tl.full((BLOCK_SIZE,), -1048576.0, dtype=tl.float32)
++    tl.store(cache_ptr + offset + block, background, mask=block < vocab_size)
++
++
++@triton.jit
++def _shortlist_sample_kernel(
++    sampled_ptr,
++    ids_ptr,
++    logits_ptr,
++    cache_ptr,
++    cache_stride_0,
++    cache_stride_1,
++    cache_col_ptr,
++    cache_row_mapping_ptr,
++    idx_mapping_ptr,
++    seeds_ptr,
++    pos_ptr,
++    temp_ptr,
++    NUM_IDS: tl.constexpr,
++    PADDED_NUM_IDS: tl.constexpr,
++):
++    token_idx = tl.program_id(0)
++    at = tl.arange(0, PADDED_NUM_IDS)
++    mask = at < NUM_IDS
++    ids = tl.load(ids_ptr + token_idx * NUM_IDS + at, mask=mask, other=0)
++    stored = tl.load(
++        logits_ptr + token_idx * NUM_IDS + at, mask=mask, other=float("-inf")
++    )
++    logits = stored.to(tl.float32)
++    req_state_idx = tl.load(idx_mapping_ptr + token_idx).to(tl.int64)
++    is_valid_req = req_state_idx >= 0
++    temp = tl.load(temp_ptr + req_state_idx, mask=is_valid_req, other=0.0).to(
++        tl.float32
++    )
++    if temp == 0.0:
++        # As torch.argmax over the vocabulary: the lowest id of the best logit,
++        # in whatever order the ranks' candidates are. No noise, no cache.
++        finite = tl.where(logits == logits, logits, float("-inf"))
++        best = tl.max(finite, axis=0)
++        token = tl.min(tl.where(mask & (finite == best), ids, _NO_TOKEN), axis=0)
++        tl.store(sampled_ptr + token_idx, token)
++    else:
++        col = tl.load(cache_col_ptr)
++        row = draft_logits_row(req_state_idx, cache_row_mapping_ptr)
++        offset = row * cache_stride_0 + col * cache_stride_1
++        tl.store(cache_ptr + offset + ids, stored, mask=mask & (row >= 0))
++        seed = tl.load(seeds_ptr + req_state_idx, mask=is_valid_req, other=0)
++        _, winner = gumbel_noised_argmax(
++            logits,
++            ids,
++            mask,
++            spec_step_seed(seed, col),
++            tl.load(pos_ptr + token_idx),
++            temp,
++            IS_DRAFTING=True,
++            USE_FP64=False,
++        )
++        drawn = tl.load(ids_ptr + token_idx * NUM_IDS + winner)
++        tl.store(sampled_ptr + token_idx, drawn)
++
++
++def sample_shortlist(
++    ids: torch.Tensor,  # [num_tokens, num_ids]
++    logits: torch.Tensor,  # [num_tokens, num_ids]
++    idx_mapping: torch.Tensor,  # [num_tokens]
++    temperature: torch.Tensor,  # [max_num_reqs]
++    seed: torch.Tensor,  # [max_num_reqs]
++    pos: torch.Tensor,  # [num_tokens]
++    logits_cache: torch.Tensor,  # [max_num_reqs, num_cols, vocab_size]
++    logits_cache_col: torch.Tensor,  # scalar
++    logits_cache_row_mapping: torch.Tensor | None = None,  # [max_num_reqs]
++) -> torch.Tensor:
++    """`gumbel_sample` of drafts when only these tokens can be drafted.
++
++    Same noise, same cache for requests with a temperature. Greedy ones, which
++    are told apart on the GPU because a graph replays this, cost no pass over the
++    vocabulary.
++    """
++    assert logits.dtype == logits_cache.dtype and logits_cache_col.dim() == 0
++    ids, logits = ids.contiguous(), logits.contiguous()
++    idx_mapping, pos = idx_mapping.contiguous(), pos.contiguous()
++    num_tokens, num_ids = ids.shape
++    vocab_size = logits_cache.size(-1)
++    BLOCK_SIZE = 1024
++    _shortlist_background_kernel[(num_tokens, triton.cdiv(vocab_size, BLOCK_SIZE))](
++        logits_cache,
++        logits_cache.stride(0),
++        logits_cache.stride(1),
++        logits_cache_col,
++        logits_cache_row_mapping,
++        idx_mapping,
++        temperature,
++        vocab_size,
++        BLOCK_SIZE=BLOCK_SIZE,
++    )
++    sampled = ids.new_empty(num_tokens, dtype=torch.int64)
++    _shortlist_sample_kernel[(num_tokens,)](
++        sampled,
++        ids,
++        logits,
++        logits_cache,
++        logits_cache.stride(0),
++        logits_cache.stride(1),
++        logits_cache_col,
++        logits_cache_row_mapping,
++        idx_mapping,
++        seed,
++        pos,
++        temperature,
++        NUM_IDS=num_ids,
++        PADDED_NUM_IDS=triton.next_power_of_2(num_ids),
++    )
++    return sampled
+--- a/vllm/v1/worker/gpu/spec_decode/speculator.py
++++ b/vllm/v1/worker/gpu/spec_decode/speculator.py
+@@ -40,7 +40,7 @@
+ from vllm.v1.worker.gpu.model_states.interface import ModelState
+ from vllm.v1.worker.gpu.sample.batch_shard import batch_sharded_sampling_enabled
+ from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
+-from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
++from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample, sample_shortlist
+ from vllm.v1.worker.gpu.spec_decode.acceptance_estimator import (
+     OnlineAcceptanceEstimator,
+ )
+@@ -635,6 +635,28 @@
+     ) -> torch.Tensor:
+         if draft_logits is None and self.use_local_argmax_reduction:
+             return self.get_draft_top_tokens(hidden_states, spec_step_idx)
++
++        if (
++            draft_logits is not None
++            and self.draft_watermarker is None
++            and self.acceptance_estimator is None
++            and not self.use_fp64_gumbel
++            and hasattr(self.model, "compute_draft_shortlist")
++        ):
++            shortlist = self.model.compute_draft_shortlist(
++                hidden_states, draft_logits.values.dtype
++            )
++            if shortlist is not None:
++                return sample_shortlist(
++                    *shortlist,
++                    idx_mapping,
++                    temperature,
++                    seeds,
++                    sample_src_positions,
++                    draft_logits.values,
++                    draft_step,
++                    draft_logits.row_mapping,
++                )
+ 
+         logits = self.compute_draft_logits(hidden_states, spec_step_idx)
+         if draft_logits is not None and self.draft_watermarker is not None:
+--- a/vllm/config/vllm.py
++++ b/vllm/config/vllm.py
+@@ -843,7 +843,7 @@ class VllmConfig:
+             or num_new_sampled_tokens <= 0
+         ):
+             return {decode_query_len: max_num_seqs}
+-        from ml5_spark import depth
++        from ml5_spark import copy_verify, depth
+         from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
+ 
+         dense_schedule = build_dynamic_sd_schedule_lookup(
+@@ -852,12 +852,20 @@ class VllmConfig:
+             vllm_num_speculative_tokens=self.num_speculative_tokens,
+         )
+         # By ascending batch size, so each query length keeps its widest batch.
+-        return {
++        lens = {
+             k + num_new_sampled_tokens: batch_size
+             for batch_size, most in enumerate(dense_schedule)
+             if batch_size > 0
+             for k in (depth.choices(most) if depth.ENABLED else (most,))  # LAB
+         }
++        if (
++            copy_verify.COPY_SUFFIX > 0
++            and 4 <= self.num_speculative_tokens <= copy_verify.DRAFT_MAX_K
++        ):
++            for k in range(4, self.num_speculative_tokens + 1):
++                q = k + num_new_sampled_tokens
++                lens[q] = max(lens.get(q, 0), min(max_num_seqs, 2 if k == self.num_speculative_tokens else 1))
++        return lens
+ 
+     def get_draft_decode_cudagraph_request_sizes(self) -> list[int]:
+         """Request counts of the FULL graphs of one-token draft decodes (see

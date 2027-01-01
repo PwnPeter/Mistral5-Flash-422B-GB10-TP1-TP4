@@ -1143,8 +1143,9 @@ run_one_arm_topo() {
 
   local extra_env_flags=()
   if [ -n "$env_csv" ]; then
-    local IFS=','
-    for kv in $env_csv; do
+    local _kvs=()
+    IFS=',' read -ra _kvs <<< "$env_csv"
+    for kv in "${_kvs[@]}"; do
       [ -n "$kv" ] && extra_env_flags+=(-e "$kv")
     done
   fi

@@ -1,0 +1,96 @@
+Wave 19 LAZY_WARNS=0 fix: retain b12x PreparationSession lifetime for GDP prefill
+and b12x RoCE, and declare MXFP8 linear plans across the full model (including any
+multimodal wrapper) before profile_run.
+
+Previously, _run_b12x_gdp_prefill opened `with PreparationSession(...) as session:`,
+whose __exit__ immediately called session.close() -> _release_payload() -> plan._clear(),
+clearing decl._prepared back to None before gdp_prefill.bind() ran on the very next
+line. That caused require_prepared(decl, "sequence.gdp_prefill") to log
+"was not prepared before its first use" (LAZY_WARNS=1 on TP4 and TP3) and re-prepare
+the plan a second time into _LAZY_SESSIONS.
+
+--- a/vllm/models/mistral/mistral_large5/nvidia/gdp.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/gdp.py
+@@ -663,6 +663,7 @@
+     logger.info("GDP prefill: b12x SM12x CuTe-DSL kernel (VLLM_ML5_GDP_B12X_PREFILL=1).")
+ 
+ _B12X_GDP_PREFILL_CACHE: dict[tuple, tuple] = {}
++_B12X_GDP_PREFILL_SESSIONS: dict[tuple[torch.device, int], object] = {}
+ 
+ 
+ def _run_b12x_gdp_prefill(
+@@ -779,12 +780,26 @@
+             )
+             return PreparedCall(run=lambda: prepared_state.run(binding))
+ 
+-        with PreparationSession(
+-            device=device, autotune=False, compile_workers=0
+-        ) as session:
+-            guard = session.prepare(
+-                (decl.request(name="ml5_gdp_prefill", prepare_call=prepare_call),)
++        import threading
++
++        # Keep the session alive across calls: PreparationSession.close() releases
++        # every installed plan payload (clearing decl._prepared to None) and would
++        # otherwise force lazy re-preparation on the very next gdp_prefill.bind().
++        # prime=False compiles and binds without mutating live ssm_state twice.
++        session_key = (device, threading.get_ident())
++        session = _B12X_GDP_PREFILL_SESSIONS.get(session_key)
++        if session is None or getattr(session, "state", None) == "CLOSED":
++            session = PreparationSession(
++                device=device,
++                autotune=False,
++                compile_workers=0,
++                prime=False,
++                reclaim_programs=False,
+             )
++            _B12X_GDP_PREFILL_SESSIONS[session_key] = session
++        guard = session.prepare(
++            (decl.request(name="ml5_gdp_prefill", prepare_call=prepare_call),)
++        )
+         cached = (decl, scratch_box[0], guard)
+         _B12X_GDP_PREFILL_CACHE[key] = cached
+ 
+--- a/vllm/distributed/device_communicators/b12x_roce_all_reduce.py
++++ b/vllm/distributed/device_communicators/b12x_roce_all_reduce.py
+@@ -78,10 +78,14 @@
+             calls = [_preparation.prepared_call(state, inp=seed) for seed in seeds]
+             return PreparedCall(run=lambda: [call.run() for call in calls])
+ 
+-        with PreparationSession(
+-            device=device, autotune=False, compile_workers=2
+-        ) as session:
+-            session.prepare((plan.request(name="roce", prepare_call=prepare),))
++        # Keep the session alive until destroy() so self.plan stays prepared.
++        self._session = PreparationSession(
++            device=device,
++            autotune=False,
++            compile_workers=2,
++            reclaim_programs=False,
++        )
++        self._session.prepare((plan.request(name="roce", prepare_call=prepare),))
+         self.plan = plan
+         self.runtime = runtime
+         logger.info(
+@@ -114,6 +118,10 @@
+             yield
+ 
+     def destroy(self) -> None:
++        session = getattr(self, "_session", None)
++        if session is not None:
++            self._session = None
++            session.close()
+         if self.runtime is not None:
+             self.runtime.close()
+             self.runtime = None
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -496,7 +496,7 @@
+             from ml5_spark.warmup import prepare_mxfp8
+ 
+             prepare_mxfp8(
+-                (language_model, getattr(self.speculator, "model", None)),
++                (self.model, language_model, getattr(self.speculator, "model", None)),
+                 self.max_num_tokens,
+             )
+         time_after_load = time.perf_counter()

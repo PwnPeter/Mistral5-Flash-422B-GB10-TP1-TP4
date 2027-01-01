@@ -19,7 +19,7 @@ cluster coordinator invokes `launch.sh --local` once on each selected host. Rank
 
 ## 2. What runs
 
-The build recipe retains `ml5-spark:latest` as its compatibility tag. It applies 88 patches with zero fuzz, including 57 local patches. The pinned ring-s8 sources supply the trunk and expert kernels. Patches 0701, 0702, 0703 and 0705 retain warmup, ordered scoring, long prompt admission and paged prefill. Wave 10 adds 1301–1303 to the Wave 9 series.
+The build recipe retains `ml5-spark:latest` as its compatibility tag. It applies 93 patches with zero fuzz, including 62 local patches. The pinned ring-s8 sources supply the trunk and expert kernels. Patches 0701, 0702, 0703 and 0705 retain warmup, ordered scoring, long prompt admission and paged prefill. Wave 10 adds 1301–1303 to the Wave 9 series.
 
 | Patch | Responsibility |
 |---|---|
@@ -55,6 +55,11 @@ The build recipe retains `ml5-spark:latest` as its compatibility tag. It applies
 | 1801 | Doorbell-first RoCE overlap on 2-hop fabrics (ring4/chain3) and verify-to-draft handoff cuts |
 | 1901 | TP2 next-MoE predictive `O_DIRECT` pre-staging, `chain3` packed shared-expert overlap, doorbell-first shared-expert overlap, Q2 draft `BF12+CSR` shortlist rescoring, and thinking-boundary depth adaptation |
 | 1902 | Per-request GPU CopySuffix (40-register zero-spill CUDA C++, greedy & sampled with exact verifier logits) |
+| 2001 | K<=6 fused multi-lane copy-verify + GDP conv ring, context-aware depth scaling, and 8*T-byte inline RDMA argmax |
+| 2002 | Persistent b12x `PreparationSession` lifetime for GDP prefill and RoCE all-reduce plus full-model MXFP8 declaration (`LAZY_WARNS=0`) |
+| 2003 | Unlock TP4 `K<=6` copy-verify (incl. `B==1`, graph-capped, stale-copy safe, non-polluting depth EMA), deterministic shortlist draft sampling skipping 262K vocab cache on greedy `temp=0`, and deterministic `depth.py` lane trim tie-breaks |
+| 2004 | Batch-invariant `M=1..8` decode parity: ordered MoE (`deterministic_output`), 16-split GB10 sparse MQA through `M=8`, `ll_bf16` dotprod router/GDP fallbacks through `M=8` (including TP3 `N=48`), and TP1 GDP Strands split guard |
+| 2005 | Single-writer deterministic `tiny_decode` (`fc1_ktg=1`, `fc2_ktg=1`, FP32 per-route partials in `micro_intermediate` tail reduced in fixed router order) across `M=1..8` on TP4, TP3, and TP2-paged (including `-1` absent routes) |
 
 Device code lives in `csrc/ml5_strands.cu`, `csrc/wide_roce.cuh` and `csrc/ml5_sm121.cu`. The selectors, activation buffers and checkpoint readers live in `ml5_spark`.
 

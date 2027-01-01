@@ -44,6 +44,7 @@ from torch.distributed import ProcessGroup
 
 from ..topology.gids import ANY_IPV4, ipv4_roce_v2, read_gid_table
 from . import trace as _trace
+from ._host_numa import HostNumaRegion, allocate_rdma_region
 from ._kernels import (
     PACK_BYTES,
     Launch,
@@ -470,6 +471,8 @@ class RoceOneshotAllReduce:
         self._closed = False
         self._lock = threading.Lock()
         self._proxy: Optional[Any] = None
+        self._region_alloc: Optional[HostNumaRegion] = None
+        self._region_allocator = "cuda_host_alloc"
         self._launchers: dict[torch.dtype, Callable[..., None]] = {}
         self._reducescatter_launchers: dict[torch.dtype, Callable[..., None]] = {}
         self._gather_launcher: Optional[Callable[..., None]] = None
@@ -545,10 +548,12 @@ class RoceOneshotAllReduce:
         self._slot_bytes = slot_bytes
 
         with torch.cuda.device(self.device):
-            # Pinned, zero-initialised: flags and the control record start at 0
-            # and the first sequence number is 1.
-            self._region = torch.zeros(
-                self._layout.total_bytes, dtype=torch.uint8, pin_memory=True
+            # Unified RDMA region, zero-initialised: flags and the control record
+            # start at 0 and the first sequence number is 1. Prefer CUDA VMM
+            # CU_MEM_LOCATION_TYPE_HOST_NUMA (full 236 GB/s GPU read bandwidth on
+            # GB10 vs 178 GB/s for cudaHostAlloc), with automatic fallback.
+            self._region, self._region_alloc, self._region_allocator = allocate_rdma_region(
+                self._layout.total_bytes, self.device
             )
             # The epoch is global. Stage and tail arrivals are separate
             # for every power-of-two grid size because their free-running
@@ -561,8 +566,13 @@ class RoceOneshotAllReduce:
                 device=self.device,
             )
         host_ptr = self._region.data_ptr()
-        device_ptr = self._device_pointer(host_ptr)
+        device_ptr = (
+            self._region_alloc.device_pointer()
+            if self._region_alloc is not None
+            else self._device_pointer(host_ptr)
+        )
         if device_ptr != host_ptr:
+            self.close()
             raise RuntimeError(
                 "RoCE all-reduce needs host pointers that are directly device "
                 "accessible (integrated GPU with unified addressing)"
@@ -686,13 +696,14 @@ class RoceOneshotAllReduce:
             raise RuntimeError("RoCE all-reduce connect failed: " + "; ".join(failures))
         if self.rank == 0:
             logger.info(
-                "one-shot collectives ready: world=%d hcas=%s stripes=%d gids=%s max_size=%d traffic_class=%d",
+                "one-shot collectives ready: world=%d hcas=%s stripes=%d gids=%s max_size=%d traffic_class=%d region=%s",
                 self.world_size,
                 ",".join(self.hca_names),
                 self.stripe_count,
                 ",".join(f"{name}:{index}" for name, index in zip(self.hca_names, self.gid_indices, strict=True)),
                 self.max_size,
                 self._proxy.traffic_class,
+                self._region_allocator,
             )
 
     def _open_trace(self) -> None:
@@ -1821,6 +1832,7 @@ class RoceOneshotAllReduce:
             "stripe_hcas": list(range(self.stripe_count)),
             "threads": self._threads,
             "blocks": self._blocks,
+            "region_allocator": self._region_allocator,
         }
         if self._proxy is not None:
             info.update(self._proxy.stats())
@@ -1854,6 +1866,15 @@ class RoceOneshotAllReduce:
                 with contextlib.suppress(Exception):
                     self._trace_map.close()
                 self._trace_map = None
+            # Unmap HOST_NUMA strictly AFTER proxy.close() deregistered all RDMA MRs
+            # and after dropping tensor/numpy views into the mapping.
+            if self._region_alloc is not None:
+                self._ctrl_np = None
+                self._ctrl_words = None
+                self._error_word = None
+                self._region = None
+                self._region_alloc.close()
+                self._region_alloc = None
 
     def __del__(self) -> None:  # pragma: no cover - defensive teardown
         """Release the transport if ``close`` was never called."""

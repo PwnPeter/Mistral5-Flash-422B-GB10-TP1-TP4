@@ -257,7 +257,7 @@ class DepthController(_Acceptance):
                     self._peer_ref[3 - k] = self.seconds[this]
         self._last = now, (long_context, this)
 
-    def relative_time(self, depth: int, requests: int, *, long_context: bool = False) -> float:
+    def relative_time(self, depth: int, requests: int, *, long_context: bool = False, context_tokens: int = 0) -> float:
         """Of a step with so many drafts, against one with two. C1 paging uses measured ratios once both prices are established."""
         prices = self.long_seconds if long_context else self.seconds
         assumed = (depth - 2) * (LONG_COST if long_context else self.cost)
@@ -271,6 +271,12 @@ class DepthController(_Acceptance):
             return min(max(this / two, 0.35), 3.0)
         if LANES and depth == 1 and requests in (3, 4):
             assumed = -0.18  # one draft avoids the incremental pass as well as a target row per user
+        # NemoChonk's Spark scan prior is 8 us per 1K excess keys per lane.
+        # Each extra query scans again. Normalize against the three rows at K=2.
+        if context_tokens > 2048:
+            scan_ms = (context_tokens - 2048) * 0.000008 * requests
+            base_ms = 36 + 9 * (requests - 1)  # C1..C4 two-draft priors
+            assumed = (assumed * base_ms + (depth - 2) * scan_ms) / (base_ms + 3 * scan_ms)
         low, high = sorted((assumed / 2, assumed * 1.5))
         if long_context and depth == 3:
             high = 1.5 * self.cost  # A measured long step can still veto an optimistic prior.
@@ -356,7 +362,7 @@ class DepthController(_Acceptance):
             return 3 if self.tokens_per_step(3) / self.seconds[1, 3] > 1.03 * two else 2
         return 2
 
-    def choose(self, limit: int, requests: int = 1) -> int:
+    def choose(self, limit: int, requests: int = 1, *, context_tokens: int = 0) -> int:
         """The depth of most tokens per second, up to what the schedule gives this batch."""
         if TP1_TRIALS is not None:
             return self._standalone(limit, requests)
@@ -365,18 +371,19 @@ class DepthController(_Acceptance):
             return exploring
         if requests == 1 and (probe := self._resident_probe(depths, requests)) is not None:
             return probe
-        scores = {k: self.tokens_per_step(k) / self.relative_time(k, requests) for k in depths}
+        scores = {k: self.tokens_per_step(k) / self.relative_time(k, requests, context_tokens=context_tokens) for k in depths}
         best = max(depths, key=scores.__getitem__)
         return self._apply_hysteresis(requests, scores, best)
 
-    def plan(self, limit: int, scheduled: dict[str, int], remaining: dict[str, int] | None = None) -> int:
+    def plan(self, limit: int, scheduled: dict[str, int], remaining: dict[str, int] | None = None,
+             *, context_tokens: int = 0) -> int:
         """Plan the next proposals from completed observations, without inspecting any proposal."""
         n = len(scheduled)
         long_c4 = remaining is not None and n == 4 and MIN_DEPTH == 2 and LONG_COST > 0
         if TP1_TRIALS is not None or (not long_c4 and (not LANES or not 1 <= n <= 4)):
             self.lanes.clear()
             self.trim.clear()
-            return self.choose(limit, n)
+            return self.choose(limit, n, context_tokens=context_tokens)
         self.lanes = {key: self.lanes.get(key) or _Acceptance() for key in scheduled}
         self.trim.clear()
         depths = choices(limit) if n >= 3 or os.environ.get("ML5_EXPERT_STORE") else range(min(2, limit), limit + 1)
@@ -394,7 +401,7 @@ class DepthController(_Acceptance):
 
             def value(k):
                 rate, tail = progress(k)
-                return (rate / total + tail / slowest) / self.relative_time(k, n, long_context=True)
+                return (rate / total + tail / slowest) / self.relative_time(k, n, long_context=True, context_tokens=context_tokens)
 
             return max(depths, key=value)
         if (exploring := self.explore(depths, n)) is not None:
@@ -402,9 +409,11 @@ class DepthController(_Acceptance):
         if n == 1 and (probe := self._resident_probe(depths, n)) is not None:
             return probe
         yields = {k: sum(lane.tokens_per_step(k) for lane in self.lanes.values()) for k in depths}
-        scores = {k: yields[k] / self.relative_time(k, n) for k in depths}
+        times = {k: self.relative_time(k, n, context_tokens=context_tokens) for k in depths}
+        scores = {k: yields[k] / times[k] for k in depths}
         best = self._apply_hysteresis(n, scores, max(depths, key=scores.__getitem__))
         # A mixed batch uses token-keyed graphs. Require a timed uniform baseline first.
+        # Weak lanes stay in the scheduler's order: neither hashes nor request ids may break a tie or round a sum.
         full = self.seconds.get((n, best))
         floor = depths.start
         # On the TP2 thread reader, two strong lanes may pay for ten
@@ -412,40 +421,40 @@ class DepthController(_Acceptance):
         if (self.pair and not self.rings and PACKED and n == 4 and best == floor == 1
                 and limit == 2 and full and (4, 2) in self.seconds):
             lost = {key: lane.tokens_per_step(2) - lane.tokens_per_step(1) for key, lane in self.lanes.items()}
-            weak = {key for key, gain in lost.items() if gain < self.cost}
+            weak = [key for key, gain in lost.items() if gain < self.cost]
             if 2 <= len(weak) < n:
-                ratio = self.relative_time(1, n)
+                ratio = times[1]
                 estimated = self.seconds[4, 2] * (1 - 0.5 * (1 - ratio) * len(weak) / n)
                 price = self.packed_seconds.get((4, 2, len(weak)), estimated)
                 if (yields[2] - sum(lost[key] for key in weak)) * full > yields[1] * price:
-                    self.trim = weak
+                    self.trim = set(weak)
                     return 2
         # On resident TP4 C4, allow a mixed 14-row batch (2 strong lanes at 3, 2 weak at 2)
         # to challenge uniform 12-row k=2 once both (4, 2) and (4, 3) have measured prices.
         if (not self.paged and PACKED and n == 4 and best == floor == 2
                 and limit == 3 and full and (4, 3) in self.seconds):
             lost = {key: lane.tokens_per_step(3) - lane.tokens_per_step(2) for key, lane in self.lanes.items()}
-            weak = {key for key, gain in lost.items() if gain < self.cost}
+            weak = [key for key, gain in lost.items() if gain < self.cost]
             if 2 <= len(weak) < n:
-                weak = set(sorted(weak, key=lambda key: (lost[key], key))[:2])
-                marginal = 1 - self.relative_time(2, n) / self.relative_time(3, n)
+                weak = sorted(weak, key=lost.__getitem__)[:2]
+                marginal = 1 - times[2] / times[3]
                 estimated = self.seconds[4, 3] * (1 - 0.5 * marginal * len(weak) / n)
                 price = self.packed_seconds.get((4, 3, len(weak)), estimated)
                 if (yields[3] - sum(lost[key] for key in weak)) * full > yields[2] * price:
-                    self.trim = weak
+                    self.trim = set(weak)
                     return 3
         if PACKED and n >= 3 and full and best > floor:
             lost = {key: lane.tokens_per_step(best) - lane.tokens_per_step(floor) for key, lane in self.lanes.items()}
             # With a two-draft floor only 14/16 or 10/12 avoids padding without sacrificing a third lane.
-            weak = {key for key, gain in lost.items() if gain < self.cost * (best - floor)}
+            weak = [key for key, gain in lost.items() if gain < self.cost * (best - floor)]
             if floor == 2:
-                weak = set(sorted(weak, key=lambda key: (lost[key], key))[:2])
+                weak = sorted(weak, key=lost.__getitem__)[:2]
             saved = len(weak) * (best - floor)
             if saved >= 2 and len(weak) < n:
                 # The drafter remains rectangular. Credit only half the marginal cost until timed.
-                marginal = 1 - self.relative_time(floor, n) / self.relative_time(best, n)
+                marginal = 1 - times[floor] / times[best]
                 estimate = full * (1 - 0.5 * marginal * len(weak) / n)
                 price = self.packed_seconds.get((n, best, saved), estimate)
                 if yields[best] - sum(lost[key] for key in weak) > yields[best] * price / full:
-                    self.trim = weak
+                    self.trim = set(weak)
         return best

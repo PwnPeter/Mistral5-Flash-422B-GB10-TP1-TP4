@@ -35,6 +35,7 @@ import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
+from ._host_numa import HostNumaRegion, allocate_rdma_region
 from ._kernels import PACK_BYTES, P2PLaunch, kernel_setting_problems, p2p_recv_launcher, p2p_send_launcher
 from ._proxy import P2PLayout, P2PProxy, load as _load_proxy_library, wake_all as _wake_proxies
 from .runtime import (
@@ -182,6 +183,8 @@ class RoceOneshotP2P:
         self._closed = False
         self._lock = threading.Lock()
         self._proxy: Optional[Any] = None
+        self._region_alloc: Optional[HostNumaRegion] = None
+        self._region_allocator = "cuda_host_alloc"
         self._send_launcher: Optional[Callable[[P2PLaunch], None]] = None
         self._recv_launcher: Optional[Callable[[P2PLaunch], None]] = None
         self._align_buffers: Optional[tuple[torch.Tensor, torch.Tensor]] = None
@@ -247,7 +250,9 @@ class RoceOneshotP2P:
         self.pack_bytes = _align_up(int(pack_bytes), PACK_BYTES) if int(pack_bytes) > 0 else 0
 
         with torch.cuda.device(self.device):
-            self._region = torch.zeros(self._layout.total_bytes, dtype=torch.uint8, pin_memory=True)
+            self._region, self._region_alloc, self._region_allocator = allocate_rdma_region(
+                self._layout.total_bytes, self.device
+            )
             # Counter layout (int32 words on GPU):
             #   [0 .. n_peers - 1]                  : tx_epoch[pi]
             #   [n_peers .. 2*n_peers - 1]          : rx_epoch[pi]
@@ -264,8 +269,13 @@ class RoceOneshotP2P:
             )
 
         host_ptr = self._region.data_ptr()
-        device_ptr = self._device_pointer(host_ptr)
+        device_ptr = (
+            self._region_alloc.device_pointer()
+            if self._region_alloc is not None
+            else self._device_pointer(host_ptr)
+        )
         if device_ptr != host_ptr:
+            self.close()
             raise RuntimeError(
                 "RoCE P2P needs host pointers that are directly device accessible "
                 "(integrated GPU with unified addressing)"
@@ -827,6 +837,7 @@ class RoceOneshotP2P:
             "timeout_ms": self.timeout_ms,
             "threads": self._threads,
             "blocks": self._blocks,
+            "region_allocator": self._region_allocator,
         }
         if self._proxy is not None:
             info.update(self._proxy.stats())
@@ -842,6 +853,12 @@ class RoceOneshotP2P:
             if self._proxy is not None:
                 self._proxy.close()
                 self._proxy = None
+            if self._region_alloc is not None:
+                self._ctrl_np = None
+                self._ctrl_words = None
+                self._region = None
+                self._region_alloc.close()
+                self._region_alloc = None
 
     def __del__(self) -> None:  # pragma: no cover - defensive teardown
         with contextlib.suppress(Exception):

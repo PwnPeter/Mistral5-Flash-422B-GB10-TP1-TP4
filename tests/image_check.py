@@ -198,7 +198,7 @@ class Vllm(unittest.TestCase):
                 self.assertFalse(parsed.enable_dbo)
                 if tp >= 3:
                     self.assertCountEqual(config.compilation_config.compile_sizes, launch.WARM_TOKENS)
-                self.assertEqual(speculation.num_speculative_tokens, 3)
+                self.assertEqual(speculation.num_speculative_tokens, 6 if tp == 4 else 3)  # MTP's own drafts are below
                 self.assertEqual([[*row] for row in speculation.num_speculative_tokens_per_batch_size], launch.DRAFTS[tp])
                 self.assertEqual(config.cache_config.kv_cache_memory_bytes, launch.KV_GIB[tp] * 2**30)
                 self.assertTrue(config.cache_config.enable_prefix_caching)

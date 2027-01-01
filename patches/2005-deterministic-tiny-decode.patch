@@ -1,0 +1,506 @@
+Single-writer deterministic tiny_decode (fc1_ktg=1, fc2_ktg=1, FP32 per-route
+partials in the micro_intermediate tail reduced in fixed router order) for
+W4A8-MX clamped_relu2 decode (M=1..8).
+
+Eliminates cross-CTA atomics and per-step zero_() memsets while keeping
+TP4 (I=1792), TP3 (I=2432), and TP2-paged (I=3584, with -1 absent routes)
+on micro tiny_decode across M=1..8 with exact M=1..8 row-0 invariance.
+
+--- a/flashinfer/experimental/b12x/moe/_shared/kernels/tiny_decode.py
++++ b/flashinfer/experimental/b12x/moe/_shared/kernels/tiny_decode.py
+@@ -43,6 +43,8 @@
+ import cutlass
+ import cutlass.cute as cute
+ import torch
++import triton
++import triton.language as tl
+ from cutlass import Float32, Uint32
+ from cutlass.cutlass_dsl import Int32, Int64
+ from b12x.moe._shared.kernels.routing_ids import local_expert_id
+@@ -97,6 +99,24 @@
+ _TINY_DECODE_SPARSE_MIN_EXPERTS = 256
+ 
+ 
++@triton.jit
++def _tiny_decode_det_reduce_kernel(
++    partials_ptr,
++    out_ptr,
++    TOPK: tl.constexpr,
++    H: tl.constexpr,
++    BLOCK_H: tl.constexpr,
++):
++    tok = tl.program_id(0)
++    col = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
++    mask = col < H
++    acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
++    base = tok * TOPK * H + col
++    for s in tl.static_range(TOPK):
++        acc += tl.load(partials_ptr + base + s * H, mask=mask, other=0.0)
++    tl.store(out_ptr + tok * H + col, acc.to(out_ptr.dtype.element_ty), mask=mask)
++
++
+ def tiny_decode_max_tokens(
+     activation: str,
+     num_experts: int | None = None,
+@@ -132,6 +152,7 @@
+         relu2_clamp_scale: float | None = None,
+         weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
+         use_pdl: bool = False,
++        deterministic_output: bool = False,
+     ):
+         if activation not in ("silu", CLAMPED_RELU2):
+             raise ValueError(
+@@ -187,6 +208,7 @@
+             None if relu2_clamp_scale is None else 1.0 / float(relu2_clamp_scale)
+         )
+         self.use_pdl = bool(use_pdl)
++        self.deterministic_output = bool(deterministic_output)
+         self._cfg_key = None
+         self._c = None
+         self._fc2_act_smem_words = 0
+@@ -220,12 +242,18 @@
+         kt2 = -(-n // 128)
+         inter_stride = (2 * n) if self.is_gated else n
+         nt13 = -(-inter_stride // 256)
+-        fc1_kt_per_task = _FC1_KT_PER_TASK if kt13 % _FC1_KT_PER_TASK == 0 else 2
+-        # FC2 walks the intermediate dim in per-task groups of K tiles. Odd
+-        # tile counts (e.g. n=384 -> 3 tiles from GLM 2048/TP6 padded shards)
+-        # drop to one tile per task; partials are scatter-added, so the task
+-        # split does not change results.
+-        fc2_kt_per_task = _FC2_KT_PER_TASK if kt2 % _FC2_KT_PER_TASK == 0 else 1
++        if self.deterministic_output:
++            # Single-writer FC1 and FC2 eliminate all cross-CTA atomics; FC2
++            # writes per-route FP32 partials reduced in fixed router order.
++            fc1_kt_per_task = kt13
++            fc2_kt_per_task = kt2
++        else:
++            fc1_kt_per_task = _FC1_KT_PER_TASK if kt13 % _FC1_KT_PER_TASK == 0 else 2
++            # FC2 walks the intermediate dim in per-task groups of K tiles. Odd
++            # tile counts (e.g. n=384 -> 3 tiles from GLM 2048/TP6 padded shards)
++            # drop to one tile per task; partials are scatter-added, so the task
++            # split does not change results.
++            fc2_kt_per_task = _FC2_KT_PER_TASK if kt2 % _FC2_KT_PER_TASK == 0 else 1
+         cfg = dict(
+             m=m,
+             k=k,
+@@ -277,7 +305,9 @@
+             self.weight_pack,
+         )
+         if self.relu2_clamp_scale is not None:
+-            return base + (("relu2_clamp_scale", self.relu2_clamp_scale),)
++            base = base + (("relu2_clamp_scale", self.relu2_clamp_scale),)
++        if self.deterministic_output:
++            base = base + (("deterministic_output", True),)
+         return base
+ 
+     @cute.jit
+@@ -600,27 +630,31 @@
+             # shared memory. All 8 rows per warp share each cgrp pair address,
+             # so subsequent shared-memory reads broadcast with zero bank
+             # conflicts.
+-            if tidx < Int32(32 * c["fc2_kt_per_task"]):
+-                kt_i_stage = tidx // Int32(32)
+-                lane_stage = tidx % Int32(32)
+-                kt_stage = ktg * Int32(c["fc2_kt_per_task"]) + kt_i_stage
+-                elem_off = lane_stage * Int32(4)
+-                g_addr = inter_base + (
+-                    Int64(ibase) + Int64(kt_stage * Int32(128) + elem_off)
+-                ) * Int64(4)
+-                p01 = Uint32(0)
+-                p23 = Uint32(0)
+-                if cutlass.const_expr(c["k2_tail_g32"] > 0):
+-                    in_bounds = (kt_stage < Int32(c["kt2_full"])) or (
+-                        (lane_stage // Int32(8)) < Int32(c["k2_tail_g32"])
+-                    )
+-                    if in_bounds:
++            n_stage_threads = 32 * c["fc2_kt_per_task"]
++            n_stage_iters = (n_stage_threads + _BLOCK_THREADS - 1) // _BLOCK_THREADS
++            for st_it in cutlass.range_constexpr(n_stage_iters):
++                stage_idx = tidx + Int32(st_it * _BLOCK_THREADS)
++                if stage_idx < Int32(n_stage_threads):
++                    kt_i_stage = stage_idx // Int32(32)
++                    lane_stage = stage_idx % Int32(32)
++                    kt_stage = ktg * Int32(c["fc2_kt_per_task"]) + kt_i_stage
++                    elem_off = lane_stage * Int32(4)
++                    g_addr = inter_base + (
++                        Int64(ibase) + Int64(kt_stage * Int32(128) + elem_off)
++                    ) * Int64(4)
++                    p01 = Uint32(0)
++                    p23 = Uint32(0)
++                    if cutlass.const_expr(c["k2_tail_g32"] > 0):
++                        in_bounds = (kt_stage < Int32(c["kt2_full"])) or (
++                            (lane_stage // Int32(8)) < Int32(c["k2_tail_g32"])
++                        )
++                        if in_bounds:
++                            p01, p23 = self._stage_fc2_quad(g_addr, rw)
++                    else:
+                         p01, p23 = self._stage_fc2_quad(g_addr, rw)
+-                else:
+-                    p01, p23 = self._stage_fc2_quad(g_addr, rw)
+-                smem_off = tidx * Int32(8)
+-                st_shared_u32(act_smem_base + smem_off, p01)
+-                st_shared_u32(act_smem_base + smem_off + Int32(4), p23)
++                    smem_off = stage_idx * Int32(8)
++                    st_shared_u32(act_smem_base + smem_off, p01)
++                    st_shared_u32(act_smem_base + smem_off + Int32(4), p23)
+             cute.arch.sync_threads()
+ 
+             acc0 = Float32(0.0)
+@@ -679,21 +713,35 @@
+                 acc1 = acc1 * rw
+                 acc2 = acc2 * rw
+                 acc3 = acc3 * rw
+-            # pair consecutive output rows: partner lane differs in r8 bit0 (lane^4)
+-            o0 = cute.arch.shuffle_sync_bfly(acc0, offset=4)
+-            o1 = cute.arch.shuffle_sync_bfly(acc1, offset=4)
+-            o2 = cute.arch.shuffle_sync_bfly(acc2, offset=4)
+-            o3 = cute.arch.shuffle_sync_bfly(acc3, offset=4)
+-            if cgrp == Int32(0):
+-                if (r8 % Int32(2)) == Int32(0):
+-                    ob = out_base + Int64(tok) * Int64(c["k"] * 2)
++            if cutlass.const_expr(self.deterministic_output):
++                if cgrp == Int32(0):
++                    ob = out_base + Int64(rt_idx) * Int64(c["k"] * 4)
+                     accs = (acc0, acc1, acc2, acc3)
+-                    others = (o0, o1, o2, o3)
+                     for v in cutlass.range_constexpr(4):
+                         p2 = nt * Int32(256) + n8c * Int32(32) + Int32(v * 8) + r8
+-                        scatter_add_bf16x2(
+-                            ob + Int64(p2) * Int64(2), accs[v], others[v]
+-                        )
++                        st_global_f32(ob + Int64(p2) * Int64(4), accs[v])
++            else:
++                # pair consecutive output rows: partner lane differs in r8 bit0 (lane^4)
++                o0 = cute.arch.shuffle_sync_bfly(acc0, offset=4)
++                o1 = cute.arch.shuffle_sync_bfly(acc1, offset=4)
++                o2 = cute.arch.shuffle_sync_bfly(acc2, offset=4)
++                o3 = cute.arch.shuffle_sync_bfly(acc3, offset=4)
++                if cgrp == Int32(0):
++                    if (r8 % Int32(2)) == Int32(0):
++                        ob = out_base + Int64(tok) * Int64(c["k"] * 2)
++                        accs = (acc0, acc1, acc2, acc3)
++                        others = (o0, o1, o2, o3)
++                        for v in cutlass.range_constexpr(4):
++                            p2 = nt * Int32(256) + n8c * Int32(32) + Int32(v * 8) + r8
++                            scatter_add_bf16x2(
++                                ob + Int64(p2) * Int64(2), accs[v], others[v]
++                            )
++        elif cutlass.const_expr(self.deterministic_output):
++            if cgrp == Int32(0):
++                ob = out_base + Int64(rt_idx) * Int64(c["k"] * 4)
++                for v in cutlass.range_constexpr(4):
++                    p2 = nt * Int32(256) + n8c * Int32(32) + Int32(v * 8) + r8
++                    st_global_f32(ob + Int64(p2) * Int64(4), Float32(0.0))
+ 
+         if cutlass.const_expr(self.use_pdl):
+             cute.arch.sync_threads()
+@@ -746,7 +794,12 @@
+                 sfb2_ptr, cute.make_layout(Int64(c["weight_E"] * c["sfb2_bytes"]))
+             )
+             topk_weights = cute.make_tensor(tw_ptr, cute.make_layout(Int32(c["rt"])))
+-            out = cute.make_tensor(out_ptr, cute.make_layout(Int32(c["m"] * c["k"])))
++            out = cute.make_tensor(
++                out_ptr,
++                cute.make_layout(
++                    Int32(c["rt"] * c["k"] if self.deterministic_output else c["m"] * c["k"])
++                ),
++            )
+             self.kernel_phase2(
+                 inter,
+                 w2,
+@@ -776,6 +829,11 @@
+         topk_weights: torch.Tensor,
+         out: torch.Tensor,
+         weight_pack: str | None = None,
++        deterministic_output: bool = False,
++        partials_fp32: torch.Tensor | None = None,
++        m: int = 0,
++        num_topk: int = 0,
++        k: int = 0,
+     ):
+         if weight_pack is not None:
+             require_compiled_w4a8_weight_pack(
+@@ -815,9 +873,17 @@
+                 dt, t.data_ptr(), cute.AddressSpace.gmem, assumed_align=align
+             )
+ 
+-        inter_fp32.zero_()
+-        out.zero_()
+         stream = current_cuda_stream()
++        if deterministic_output:
++            if partials_fp32 is None:
++                raise ValueError(
++                    "deterministic tiny_decode requires a partials_fp32 buffer"
++                )
++            out_arg = ptr(cutlass.Float32, partials_fp32)
++        else:
++            inter_fp32.zero_()
++            out.zero_()
++            out_arg = ptr(cutlass.BFloat16, out)
+         args = (
+             ptr(cutlass.BFloat16, x),
+             ptr(cutlass.Uint8, w13_rp.view(torch.uint8)),
+@@ -831,11 +897,19 @@
+                 4 if topk_ids.dtype == torch.int32 else 8,
+             ),
+             ptr(cutlass.Float32, topk_weights, 4),
+-            ptr(cutlass.BFloat16, out),
++            out_arg,
+             stream,
+         )
+         compiled_fc1(*args)
+         compiled_fc2(*args)
++        if deterministic_output:
++            _tiny_decode_det_reduce_kernel[(m, (k + 255) // 256)](
++                partials_fp32,
++                out,
++                TOPK=num_topk,
++                H=k,
++                BLOCK_H=256,
++            )
+ 
+ 
+ class MoETinyDecodeKernelBackendPhase1(MoETinyDecodeKernelBackend):
+@@ -848,6 +922,7 @@
+         w13_layout: str = "w31",
+         weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
+         use_pdl: bool = False,
++        deterministic_output: bool = False,
+     ):
+         super().__init__(
+             activation=activation,
+@@ -855,6 +930,7 @@
+             compile_time_phase=1,
+             weight_pack=weight_pack,
+             use_pdl=use_pdl,
++            deterministic_output=deterministic_output,
+         )
+ 
+ 
+@@ -870,6 +946,7 @@
+         relu2_clamp_scale: float | None = None,
+         weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
+         use_pdl: bool = False,
++        deterministic_output: bool = False,
+     ):
+         super().__init__(
+             activation=activation,
+@@ -879,4 +956,5 @@
+             relu2_clamp_scale=relu2_clamp_scale,
+             weight_pack=weight_pack,
+             use_pdl=use_pdl,
++            deterministic_output=deterministic_output,
+         )
+--- a/flashinfer/experimental/b12x/moe/fused_moe/_impl.py
++++ b/flashinfer/experimental/b12x/moe/fused_moe/_impl.py
+@@ -4490,8 +4490,7 @@
+             1 <= num_tokens and k % 256 == 0 and 0 < num_topk <= 32 and weight_E > 0
+         )
+     return (
+-        not deterministic_output
+-        and _tiny_decode_swiglu_supported(
++        _tiny_decode_swiglu_supported(
+             swiglu_clamp_after_silu=swiglu_clamp_after_silu,
+             swiglu_alpha=swiglu_alpha,
+             swiglu_beta=swiglu_beta,
+@@ -5718,7 +5717,13 @@
+     quant_mode = _normalize_quant_mode_for_source(quant_mode, source_format)
+     activation = normalize_moe_activation(activation)
+     raw_deterministic_output = bool(deterministic_output)
+-    deterministic_output = bool(deterministic_output and implementation == "dynamic")
++    deterministic_output = bool(
++        deterministic_output
++        and (
++            implementation == "dynamic"
++            or (implementation == "micro" and quant_mode == "w4a8_mx")
++        )
++    )
+     swiglu_limit, swiglu_alpha, swiglu_beta = _normalize_swiglu_params(
+         activation,
+         swiglu_limit,
+@@ -6422,9 +6427,12 @@
+                 // 4,
+             )
+         if quant_mode == "w4a8_mx":
+-            # tiny_decode stages fp32 [routed_rows, w1_rows] FC1 sums here.
++            # tiny_decode stages fp32 [routed_rows, w1_rows] FC1 sums here
++            # (and [routed_rows, k] FC2 per-route partials when deterministic).
+             micro_intermediate_elements = max(
+-                micro_intermediate_elements, max_rows * activation_spec.w1_rows(n)
++                micro_intermediate_elements,
++                max_rows
++                * (activation_spec.w1_rows(n) + (k if deterministic_output else 0)),
+             )
+             if n % 128 == 0:
+                 # Trellis-native micro decode: per-token f16-pair
+@@ -6490,7 +6498,7 @@
+             num_topk=num_topk,
+             device=device,
+             dtype=dtype,
+-            deterministic_output=False,
++            deterministic_output=bool(deterministic_output),
+             tensor_specs=common_specs
+             + (
+                 _TensorAllocSpec(
+@@ -11199,6 +11207,16 @@
+             tile_m=16,
+             tile_n=128,
+         )
++    elif (
++        implementation == "micro"
++        and quant_mode == "w4a8_mx"
++        and bool(deterministic_output)
++        and source_format != "b12x_trellis"
++    ):
++        execution = replace(
++            execution,
++            reduction=OutputReduction.ROUTE_BUFFER_TOPK_SUM,
++        )
+     if not weight_plan.supports(
+         quant_mode=quant_mode,
+         execution=execution,
+@@ -11954,6 +11972,14 @@
+             isinstance(resolved, TPDynamicWorkspace)
+             and plan.deterministic_output
+             and resolved.route_output.numel() < plan.routed_rows * plan.k
++        )
++        or (
++            isinstance(resolved, TPMicroWorkspace)
++            and plan.deterministic_output
++            and plan.quant_mode == "w4a8_mx"
++            and resolved.micro_intermediate.numel()
++            < plan.routed_rows
++            * ((plan.n if plan.activation == CLAMPED_RELU2 else 2 * plan.n) + plan.k)
+         )
+         or (
+             isinstance(resolved, TPDynamicWorkspace)
+@@ -18681,6 +18707,7 @@
+     relu2_clamp_scale: float | None = None,
+     weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
+     use_pdl: bool | None = None,
++    deterministic_output: bool = False,
+ ):
+     from b12x.moe._shared.kernels.tiny_decode import (
+         MoETinyDecodeKernelBackendPhase1,
+@@ -18703,6 +18730,7 @@
+             activation=activation,
+             weight_pack=resolved_pack,
+             use_pdl=resolved_pdl,
++            deterministic_output=deterministic_output,
+         ),
+         MoETinyDecodeKernelBackendPhase2(
+             activation=activation,
+@@ -18710,6 +18738,7 @@
+             relu2_clamp_scale=relu2_clamp_scale,
+             weight_pack=resolved_pack,
+             use_pdl=resolved_pdl,
++            deterministic_output=deterministic_output,
+         ),
+     ):
+         kernel.configure(m, k, n, num_topk, weight_E, device=device)
+@@ -18735,7 +18764,7 @@
+             dummy(cutlass.Uint8),
+             dummy(ids_type, 16 if topk_ids_dtype == torch.int32 else 8),
+             dummy(cutlass.Float32),
+-            dummy(cutlass.BFloat16),
++            dummy(cutlass.Float32 if deterministic_output else cutlass.BFloat16),
+             current_cuda_stream(),
+             compile_spec=KernelCompileSpec.from_key(
+                 "integration.tp_moe.tiny_decode",
+@@ -18772,6 +18801,7 @@
+     swiglu_limit: float | None = None,
+     relu2_clamp_scale: float | None = None,
+     weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
++    deterministic_output: bool = False,
+ ) -> None:
+     from b12x.moe._shared.kernels.tiny_decode import (
+         MoETinyDecodeKernelBackend,
+@@ -18791,10 +18821,17 @@
+         swiglu_limit=swiglu_limit,
+         relu2_clamp_scale=relu2_clamp_scale,
+         weight_pack=resolved_pack,
++        deterministic_output=deterministic_output,
+     )
+     rt = m * num_topk
+     inter_stride = n if activation == CLAMPED_RELU2 else 2 * n
+-    inter = micro_intermediate.view(torch.float32).reshape(-1)[: rt * inter_stride]
++    flat_inter = micro_intermediate.view(torch.float32).reshape(-1)
++    inter = flat_inter[: rt * inter_stride]
++    partials = (
++        flat_inter[rt * inter_stride : rt * inter_stride + rt * k]
++        if deterministic_output
++        else None
++    )
+     MoETinyDecodeKernelBackend.launch(
+         compiled_fc1,
+         compiled_fc2,
+@@ -18808,6 +18845,11 @@
+         topk_weights=flat_weights,
+         out=scatter_output.reshape(-1),
+         weight_pack=resolved_pack,
++        deterministic_output=deterministic_output,
++        partials_fp32=partials,
++        m=m,
++        num_topk=num_topk,
++        k=k,
+     )
+ 
+ 
+@@ -18837,6 +18879,7 @@
+     weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
+     activation: str = "silu",
+     relu2_clamp_scale: float | None = None,
++    deterministic_output: bool = False,
+ ) -> None:
+     del volatile_launch_state
+     _launch_tiny_decode_flat(
+@@ -18860,6 +18903,7 @@
+         swiglu_limit=swiglu_limit,
+         relu2_clamp_scale=relu2_clamp_scale,
+         weight_pack=weight_pack,
++        deterministic_output=deterministic_output,
+     )
+ 
+ 
+@@ -18886,6 +18930,7 @@
+     weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
+     activation: str = "silu",
+     relu2_clamp_scale: float | None = None,
++    deterministic_output: bool = False,
+ ) -> None:
+     return None
+ 
+@@ -19047,6 +19092,7 @@
+     w4a8_trellis: bool = False,
+     w4a8_weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
+     reserve_sms: int = 0,
++    deterministic_output: bool = False,
+ ) -> None:
+     del stream, unit_scale_contract
+     quant_mode = _normalize_quant_mode(quant_mode)
+@@ -19077,6 +19123,7 @@
+             normalize_w4a8_weight_pack(w4a8_weight_pack),
+             activation,
+             relu2_clamp_scale,
++            deterministic_output,
+         )
+         return
+     activation_spec = _get_activation_kernel_spec(activation, quant_mode=quant_mode)
+@@ -20680,6 +20727,7 @@
+             w4a8_trellis=micro_w4a8_trellis,
+             w4a8_weight_pack=_w4a8_weight_pack_of(prepared_payload),
+             reserve_sms=plan.reserve_sms,
++            deterministic_output=plan.deterministic_output,
+         )
+     if getattr(prepared_payload, "trellis_codebook", None) == PROCEDURAL_NPK:
+         # TrellisMX: the kernel returns the reduced per-token value in the
+--- a/flashinfer/experimental/b12x/moe/fused_moe/_tuning.py
++++ b/flashinfer/experimental/b12x/moe/fused_moe/_tuning.py
+@@ -2349,6 +2349,7 @@
+         or query.quant_mode != "w4a8_mx"
+         or query.source_format != "fp4_e8m0_k32"
+         or query.csf_inline_scales
++        or query.deterministic_output
+         or query.activation != CLAMPED_RELU2
+         or query.io_dtype != "bfloat16"
+         or query.output_layout != "token"

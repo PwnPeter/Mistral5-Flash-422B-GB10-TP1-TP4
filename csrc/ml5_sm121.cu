@@ -127,8 +127,29 @@ __device__ __forceinline__ float warp_sum(float v) {
   return v;
 }
 
+__device__ __forceinline__ uint8_t stream_load(const uint8_t* ptr) {
+#ifdef ML5_CPU_SHIM
+  return *ptr;
+#else
+  unsigned v;
+  asm("ld.global.cs.u8 %0, [%1];" : "=r"(v) : "l"(ptr));
+  return static_cast<uint8_t>(v);
+#endif
+}
+
+__device__ __forceinline__ uint32_t stream_load(const uint32_t* ptr) {
+#ifdef ML5_CPU_SHIM
+  return *ptr;
+#else
+  uint32_t v;
+  asm("ld.global.cs.u32 %0, [%1];" : "=r"(v) : "l"(ptr));
+  return v;
+#endif
+}
+
 // Only MTP candidates read the lossless target shard. One 128-thread CTA per candidate,
 // one thread per column of the b12x 16 x 128 tile. Escapes are zero in dense.
+// Stream weight rows with ld.global.cs so activations x stay hot across all topk CTAs.
 __global__ void draft_rescore(const uint16_t* x, const int64_t* ids,
                               const uint8_t* dense, const int32_t* ptr, const uint32_t* csr,
                               uint64_t lo, uint64_t hi, int width, int start, int topk, float* packet) {
@@ -141,14 +162,14 @@ __global__ void draft_rescore(const uint16_t* x, const int64_t* ids,
   float sum = 0;
   for (int k = 0; k < width; k += 128) {
     const uint8_t* tile = dense + offset + static_cast<size_t>(k / 128) * 3072u;
-    const unsigned code = (tile[exp] >> ((t & 1) * 4)) & 15;
+    const unsigned code = (stream_load(tile + exp) >> ((t & 1) * 4)) & 15;
     const unsigned e = ((code < 8 ? lo : hi) >> ((code & 7) * 8)) & 255;
-    const unsigned b = tile[sm];
+    const unsigned b = stream_load(tile + sm);
     const unsigned bits = ((b & 128) << 8) | (e << 7) | (b & 127);
     sum += __uint_as_float(bits << 16) * __uint_as_float(unsigned(x[k + t]) << 16);
   }
   for (int i = ptr[row] + t; i < ptr[row + 1]; i += 128) {
-    const unsigned pair = csr[i];
+    const unsigned pair = stream_load(csr + i);
     sum += __uint_as_float(pair & 0xffff0000u) * __uint_as_float(unsigned(x[pair & 65535]) << 16);
   }
   __shared__ float partial[4];

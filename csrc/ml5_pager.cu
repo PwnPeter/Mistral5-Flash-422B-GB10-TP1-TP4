@@ -111,7 +111,19 @@ __host__ __device__ __forceinline__ uint32_t record_parts(const Ml5Slots& to) {
   return (to.bytes[0] + to.bytes[1] + to.bytes[2] + to.bytes[3] + kPartBytes - 1) / kPartBytes;
 }
 
+__device__ __forceinline__ void stream_store_16(uint4* dst, uint4 value) {
+#ifdef ML5_CPU_SHIM
+  *dst = value;
+#else
+  asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
+               :: "l"(dst), "r"(value.x), "r"(value.y), "r"(value.z), "r"(value.w) : "memory");
+#endif
+}
+
 // One block copies one part of a record, whose sections follow one another, to an expert's slot.
+// Decode fills keep L2 caching (StreamStore=false) so freshly arrived experts stay hot for MoE;
+// bulk prefill waves & background promotions stream (StreamStore=true, st.global.cs) to protect L2.
+template <bool StreamStore = false>
 __device__ __forceinline__ void copy_part(const char* record, const Ml5Slots& to, uint32_t slot, uint32_t part,
                                           const Ml5Slots* home = nullptr, uint32_t promote = 0) {
   // Expert sections are 16-byte aligned, but can straddle two parts.
@@ -129,8 +141,13 @@ __device__ __forceinline__ void copy_part(const char* record, const Ml5Slots& to
       char* resident = promote ? home->base[section] + static_cast<uint64_t>(promote - 1) * size : nullptr;
       for (uint32_t at = first + threadIdx.x * 16; at < stop; at += kThreads * 16) {
         const uint4 value = load_pinned_16(record + base + at);
-        *reinterpret_cast<uint4*>(dst + at) = value;
-        if (promote) *reinterpret_cast<uint4*>(resident + at) = value;
+        if constexpr (StreamStore) {
+          stream_store_16(reinterpret_cast<uint4*>(dst + at), value);
+          if (promote) stream_store_16(reinterpret_cast<uint4*>(resident + at), value);
+        } else {
+          *reinterpret_cast<uint4*>(dst + at) = value;
+          if (promote) *reinterpret_cast<uint4*>(resident + at) = value;
+        }
       }
     }
     base = limit;
@@ -203,7 +220,7 @@ __global__ void fill(const Ml5StepArgs a) {
     if (tid == 0) wait_for(&m->arrived[i], number);
     __syncthreads();
     const uint32_t slot = load_pinned(&m->fill[i].slot);
-    copy_part(a.staging + load_pinned(&m->fill[i].buffer) * a.stride, a.slots, slot, item % parts);
+    copy_part<false>(a.staging + load_pinned(&m->fill[i].buffer) * a.stride, a.slots, slot, item % parts);
     __threadfence_system();
     __syncthreads();
     if (tid == 0 && atomicAdd(&a.state->landed[i], 1u) == parts - 1) {
@@ -229,7 +246,7 @@ __global__ void fill(const Ml5StepArgs a) {
 
 __global__ void copy(const Ml5CopyArgs a) {
   const uint32_t parts = record_parts(a.slots), i = blockIdx.x / parts;
-  copy_part(a.staging + a.buffer[i] * a.stride, a.slots, a.slot[i], blockIdx.x % parts, &a.home, a.promote[i]);
+  copy_part<true>(a.staging + a.buffer[i] * a.stride, a.slots, a.slot[i], blockIdx.x % parts, &a.home, a.promote[i]);
 }
 
 cudaLaunchConfig_t on(void* stream, int blocks) {

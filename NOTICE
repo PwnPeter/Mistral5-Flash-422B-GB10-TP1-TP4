@@ -51,6 +51,16 @@ Adapted sources:
 - csrc/ml5_sm121.cu: prefetch instruction, cache policy, and pacing adapted
   from christopherowen/spark-ds41f (Apache-2.0); wide-residual kernel shape
   adapted from ericlewis/spark-nemochonk (Apache-2.0).
+- csrc/ml5_ring_kernels.cu, ml5_spark/copy_verify.py, ml5_spark/argmax.py,
+  and ml5_spark/depth.py (context-aware scan prior): adapted from
+  MiaAI-Lab/NemoChonk-Engine at 0febf4b3 / 7d656719 (Apache-2.0) —
+  K<=6 fused multi-lane copy-verify planner & 8-slot GDP conv ring (PR #64),
+  context-aware MTP depth scaling (PR #74), and 8*T-byte inline RDMA argmax
+  reduction.
+- third_party/sparknet/sparknet/oneshot/_host_numa.py: CU_MEM_LOCATION_TYPE_HOST_NUMA
+  RDMA collective buffer allocation adapted from tu95/sparking at b3d2ecf7
+  (MIT License, Copyright (c) 2026 Andy Shu; full MIT notice preserved in
+  _host_numa.py).
 - patches/ modify vLLM and b12x (both Apache-2.0). tests/fixtures holds vLLM
   Python reference files under the Apache-2.0 license.
 - csrc/sparknet_header.py generates device flag-wait code from the bundled

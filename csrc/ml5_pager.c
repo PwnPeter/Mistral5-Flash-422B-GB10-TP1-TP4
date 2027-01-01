@@ -151,6 +151,7 @@ struct ml5_pager {
   struct job* job;           // of each staging buffer
   _Atomic uint32_t* loaded;  // ml5_read's completions, by buffer
   atomic_uint_fast64_t uses[2], misses[2], bytes_read;  // the first by decode steps, the second by prompts
+  atomic_uint served;  // last decode request whose post-answered prestage has finished (for ml5_drain)
   atomic_bool closing;
   pthread_mutex_t lock, scores;  // the second is for whoever changes the scores, and ml5_scores
   pthread_cond_t work, done;
@@ -1051,9 +1052,16 @@ static void answer(struct ml5_pager* p, uint32_t number) {
   atomic_fetch_add(&p->misses[0], n);
   atomic_fetch_add_explicit(&p->decode_posts, 1, memory_order_relaxed);
   atomic_fetch_add_explicit(&p->decode_bytes, n * l->bytes, memory_order_relaxed);
+  // Snapshot guess metadata before publishing m->answered so GPU ml5_fill wakes
+  // immediately without waiting on guess_from()'s mutex/ranking/cond_broadcast.
+  const uint32_t guess_layer = m->guess_layer;
+  uint32_t guessed[ML5_EXPERTS / 32];
+  const int have_guess = p->guesses && guess_layer < (uint32_t)p->layers;
+  if (have_guess) memcpy(guessed, m->guessed, sizeof guessed);
   m->count = n;
-  guess(p, m, number);
   atomic_store_explicit(word(&m->answered), number, memory_order_release);
+  if (have_guess) guess_from(p, guess_layer, guessed, number);
+  atomic_store_explicit(&p->served, number, memory_order_release);
   // Only a split or undersized bank needs to recycle buffers in this step.
   for (uint32_t i = first; i < n;) {
     while (atomic_load_explicit(word(&m->taken[i - depth]), memory_order_acquire) != number)
@@ -1336,11 +1344,11 @@ int ml5_io(struct ml5_pager* p, uint32_t* peak) {
 }
 int ml5_buffered(struct ml5_pager* p) { return atomic_load(&p->use_buffered); }
 
-// After the stream reaches a prompt a hit-only post may still be aging the scores.
+// After the stream reaches a prompt a hit-only post may still be aging scores or posting guesses.
 void ml5_drain(struct ml5_pager* p) {
   struct ml5_mailbox* m = p->mailbox;
   const uint32_t asked = atomic_load_explicit(word(&m->asked), memory_order_acquire);
-  while (atomic_load_explicit(word(&m->answered), memory_order_acquire) != asked) {
+  while (atomic_load_explicit(&p->served, memory_order_acquire) != asked) {
     if (p->closing) return;
   }
 }

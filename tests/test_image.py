@@ -157,7 +157,7 @@ class CompileTest(unittest.TestCase):
 
     def test_build_rejects_spill_stores_loads_and_missing_ptxas_report(self):
         checks = dict((name, code) for code, name in re.findall(r"awk '([^']+)' /tmp/(\w+)\.ptxas;", DOCKERFILE))
-        self.assertEqual(set(checks), {"sm121", "strands", "pager"})
+        self.assertEqual(set(checks), {"sm121", "strands", "pager", "ring_kernels"})
         self.assertEqual(len(set(checks.values())), 1)
         for name in checks:
             line, = [line for line in DOCKERFILE.splitlines() if f"tee /tmp/{name}.ptxas;" in line]

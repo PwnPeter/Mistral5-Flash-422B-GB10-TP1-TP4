@@ -14,7 +14,7 @@ struct uint4 { unsigned x, y, z, w; };
 __host__ __device__ uint4 make_uint4(unsigned, unsigned, unsigned, unsigned);
 struct dim3 { unsigned x, y, z; __host__ __device__ dim3(unsigned = 1, unsigned = 1, unsigned = 1); };
 
-__device__ void __syncthreads(), __threadfence(), __threadfence_system();
+__device__ void __syncthreads(), __syncwarp(unsigned mask = 0xffffffffu), __threadfence(), __threadfence_system();
 __device__ float __shfl_xor_sync(unsigned mask, float, int lane_mask, int width = 32);
 __device__ unsigned atomicAdd(unsigned*, unsigned), atomicOr(unsigned*, unsigned), atomicMax(unsigned*, unsigned);
 __device__ float __uint_as_float(unsigned);

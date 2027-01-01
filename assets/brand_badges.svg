@@ -15,6 +15,6 @@
   </g>
   <text x="299" y="24.5" font-size="13" font-weight="500" fill="#f0f6fc">Mistral 5 Flash 422B</text>
   <rect x="456" y="12" width="1" height="16" fill="#30363d"/>
-  <circle cx="490" cy="20" r="3" fill="#10b981"/>
+  <circle cx="490" cy="20" r="3" fill="#3fb950"/>
   <text x="501" y="24.5" font-size="13" font-weight="500" fill="#c9d1d9">100% Native <tspan fill="#6e7681">&#183;</tspan> Vision</text>
 </svg>

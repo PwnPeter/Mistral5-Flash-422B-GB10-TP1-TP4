@@ -56,6 +56,12 @@ def candidates(x, screen, packed, start, topk_fn, k: int = 32):
     return packet
 
 
+def scaled(packet, dtype: torch.dtype, scale: float):
+    """The candidates' ids and logits, rounded as the draft logits cache has them."""
+    ids, exact = packet.unbind(1)
+    return ids.int(), (exact * scale if scale != 1.0 else exact).to(dtype)
+
+
 def shortlist(packet, vocab: int, *, dtype: torch.dtype = torch.bfloat16, scale: float = 1.0):
     """Scatter every rank's exact native BF12+CSR shortlist logits into a vocab buffer.
 
@@ -64,18 +70,30 @@ def shortlist(packet, vocab: int, *, dtype: torch.dtype = torch.bfloat16, scale:
     preserves exact argmax even when 2-bit screening misranks across shards, and
     matches ``DraftLogitsCache.dtype`` with finite ``-2^20`` background logits.
     """
-    ids, exact = packet.unbind(1)
-    if scale != 1.0:
-        exact = exact * scale
+    ids, exact = scaled(packet, dtype, scale)
     logits = packet.new_full((len(packet), vocab), _NEVER, dtype=dtype)
-    return logits.scatter_(1, ids.long(), exact.to(dtype))
+    return logits.scatter_(1, ids.long(), exact)
 
 
-def draft_logits(head, x, processor):
+def rescores(head, x, processor) -> bool:
+    """Whether the drafts of these hidden states come from the shortlist."""
+    return (
+        hasattr(head, "_ml5_native")
+        and os.environ.get("VLLM_ML5_MTP_DRAFT_LMHEAD_BITS") == "2"
+        and RESCORE_TOPK > 0
+        and getattr(head, "bias", None) is None
+        and (native := head._ml5_native()) is not None
+        and hasattr(native, "_bf12_csr_weight")
+        and (MAX_ROWS <= 0 or len(x) <= MAX_ROWS)
+        and processor.soft_cap is None
+    )
+
+
+def draft_packet(head, x, processor):
+    """Every rank's candidates, `[rows, 2, k * tp]`: token ids, and their exact logits before the scale."""
     from vllm.distributed import tensor_model_parallel_all_gather
     from vllm.model_executor.layers.logits_processor import _topk
 
-    orig_shape = x.shape
     flat = x.reshape(-1, x.shape[-1]).contiguous()
     shard = head.shard_indices
     size = min(shard.num_org_elements, processor.org_vocab_size - shard.org_vocab_start_index)
@@ -85,6 +103,10 @@ def draft_logits(head, x, processor):
     packet = candidates(flat, screen, packed, shard.org_vocab_start_index, _topk, k=k)
     if head.tp_size > 1:
         packet = tensor_model_parallel_all_gather(packet, -1)
-    out_dtype = getattr(processor, "head_dtype", None) or flat.dtype
-    logits = shortlist(packet, processor.org_vocab_size, dtype=out_dtype, scale=processor.scale)
-    return logits.view(*orig_shape[:-1], processor.org_vocab_size)
+    return packet
+
+
+def draft_logits(head, x, processor):
+    out_dtype = getattr(processor, "head_dtype", None) or x.dtype
+    logits = shortlist(draft_packet(head, x, processor), processor.org_vocab_size, dtype=out_dtype, scale=processor.scale)
+    return logits.view(*x.shape[:-1], processor.org_vocab_size)

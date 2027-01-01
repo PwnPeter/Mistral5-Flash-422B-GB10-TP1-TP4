@@ -127,7 +127,10 @@ class EngineConfigTest(unittest.TestCase):
             with mock.patch.multiple(depth, MIN_DEPTH=2, ENABLED=True, LANES=len(chosen) == 4):
                 cfg = self.configs(chosen)[0]
                 lengths = cfg.get_decode_cudagraph_query_lens(cfg.uniform_decode_query_len)
-                self.assertEqual(lengths, {3: 16, 4: 15} if len(chosen) == 4 else {3: 8, 4: 8})
+                self.assertEqual(
+                    lengths,
+                    {3: 16, 4: 15, 5: 1, 6: 1, 7: 2} if len(chosen) == 4 else {3: 8, 4: 8},
+                )
                 comp = cfg.compilation_config
                 self.assertEqual(set(comp.prefill_cudagraph_capture_token_sizes), {1, 2, 3, 4, 6, 7, 8, 9, 10, 12, 14, 16})
                 sizes = comp.decode_cudagraph_capture_request_sizes

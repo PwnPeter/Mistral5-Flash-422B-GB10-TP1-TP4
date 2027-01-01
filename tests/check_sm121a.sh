@@ -21,7 +21,7 @@ bash -euo pipefail build.sh
 readelf -d ml5_spark/libml5_pager_tp2.so > pair.dynamic
 grep -Fq 'Shared library: [libml5_pager.so]' pair.dynamic
 grep -Fq '[$ORIGIN]' pair.dynamic
-for lib in sm121 strands pager; do
+for lib in sm121 strands pager ring_kernels; do
     binary="ml5_spark/libml5_${lib}.so"
     cuobjdump -lelf "$binary" >"$lib.cubins"
     grep -q 'sm_121a\.cubin' "$lib.cubins"

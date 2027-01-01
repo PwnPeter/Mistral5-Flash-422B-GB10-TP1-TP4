@@ -70,6 +70,8 @@ RUN nvcc="nvcc -O3 -std=c++17 -shared -Xcompiler -fPIC -cudart shared"; \
     gcc -std=c11 -O3 -Wall -Wextra -Werror -pthread -fPIC -c -o csrc/ml5_pager.o csrc/ml5_pager.c; \
     $nvcc -gencode=arch=compute_121a,code=sm_121a -Xptxas=-v,-warn-spills -o ml5_spark/libml5_pager.so csrc/ml5_pager.cu csrc/ml5_pager.o -lpthread -lm 2>&1 | tee /tmp/pager.ptxas; \
     awk '/bytes spill stores/ { seen++; if (!/ 0 bytes spill stores, 0 bytes spill loads/) bad++ } END { exit (!seen || bad) }' /tmp/pager.ptxas; \
+    $nvcc -gencode=arch=compute_121a,code=sm_121a -Xptxas=-v,-warn-spills -o ml5_spark/libml5_ring_kernels.so csrc/ml5_ring_kernels.cu 2>&1 | tee /tmp/ring_kernels.ptxas; \
+    awk '/bytes spill stores/ { seen++; if (!/ 0 bytes spill stores, 0 bytes spill loads/) bad++ } END { exit (!seen || bad) }' /tmp/ring_kernels.ptxas; \
     bash csrc/build_tp2.sh ml5_spark; \
     python3 -m pip install --no-index --no-deps --no-build-isolation --target /opt/ml5/site . ./third_party/sparknet; \
     install -m 755 entrypoint.sh /opt/ml5/; \

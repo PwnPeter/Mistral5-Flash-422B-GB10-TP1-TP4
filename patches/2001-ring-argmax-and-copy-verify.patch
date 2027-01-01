@@ -1,0 +1,121 @@
+Wave 19 (pruned for Wave 20): 8*T-byte inline RDMA argmax, per-request K<=6 copy
+verification hooks, and context-aware depth scaling (DSA_TC_8H and PrefixLRU pruned
+after live W19 silicon qualification).
+
+--- a/vllm/model_executor/layers/logits_processor.py
++++ b/vllm/model_executor/layers/logits_processor.py
+@@ -314,10 +314,17 @@
+
+         self._mask_outside_vocab(logits, lm_head)
+
++        vocab_start = lm_head.shard_indices.org_vocab_start_index
++        if tp_size > 1:
++            from ml5_spark.argmax import sharded_argmax
++            from vllm.distributed.parallel_state import get_tp_group
++
++            comm = getattr(get_tp_group().device_communicator, "sparknet_comm", None)
++            tokens = sharded_argmax(logits, vocab_start, tp_size, comm)
++            if tokens is not None:
++                return tokens
++
+         local_max_vals, local_max_indices = logits.max(dim=-1)
+-
+-        # Convert shard-local indices to global vocab indices.
+-        vocab_start = lm_head.shard_indices.org_vocab_start_index
+         global_indices = local_max_indices + vocab_start
+
+         if tp_size == 1:
+--- a/vllm/v1/core/sched/output.py
++++ b/vllm/v1/core/sched/output.py
+@@ -366,6 +366,8 @@
+     # drafter can skip proposing them.
+     skip_drafts: bool = False
+     ml5_scoring: bool = False
++    # Request -> (verification depth, suffix period, sampled). MTP stays rectangular.
++    ml5_copy_windows: dict[str, tuple[int, int, bool]] | None = None
+
+     # Publish these events once this step's worker output is processed, even
+     # when the step schedules no tokens but frees encoder cache entries.
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -9,7 +9,7 @@
+ from math import lcm
+ from typing import Any
+
+-from ml5_spark import depth
++from ml5_spark import copy_verify, depth
+
+ from vllm.compilation.cuda_graph import CUDAGraphStat
+ from vllm.config import KVEventsConfig, VllmConfig
+@@ -946,6 +946,15 @@
+         )
+         # Score one prompt per step, including every chunk of a long label read.
+         scoring = False
++        # Promote only the verifier's rows, before token and KV reservations.
++        copy_windows = {}
++        if (self.num_spec_tokens >= 4 and spec is not None and spec.method == "mtp"
++                and not spec.enable_adaptive_verification and self.parallel_config.pipeline_parallel_size == 1):
++            copy_windows = copy_verify.copy_windows(
++                self.running, self.num_spec_tokens, self.max_model_len,
++                min(token_budget, input_budget - len(self.running) * draft_slots),
++                self.depth_controller.trim if self.depth_controller else (),
++            )
+         # First, schedule the RUNNING requests.
+         req_index = 0
+         while req_index < len(self.running) and token_budget > 0:
+@@ -983,6 +992,8 @@
+                 + request.num_output_placeholders
+                 - request.num_computed_tokens
+             )
++            if request.request_id in copy_windows:
++                num_new_tokens = 1 + copy_windows[request.request_id][0]
+             if (self.depth_controller is not None
+                     and request.request_id in self.depth_controller.trim
+                     and not request.use_structured_output
+@@ -1211,6 +1222,8 @@
+                 )
+                 if num_scheduled_spec_tokens > 0:
+                     spec_token_ids = request.spec_token_ids
++                    if request.request_id in copy_windows:
++                        spec_token_ids = [-1] * num_scheduled_spec_tokens
+                     if len(spec_token_ids) > num_scheduled_spec_tokens:
+                         spec_token_ids = spec_token_ids[:num_scheduled_spec_tokens]
+                     scheduled_spec_decode_tokens[request.request_id] = spec_token_ids
+@@ -2067,8 +2080,13 @@
+                         r: max(1, self.requests[r].max_tokens - self.requests[r].num_output_tokens)
+                         for r in num_scheduled_tokens
+                     }
++                max_ctx_len = 0
++                for r, count in num_scheduled_tokens.items():
++                    req = self.requests[r]
++                    max_ctx_len = max(max_ctx_len, req.num_computed_tokens + count)
+                 num_spec_tokens_to_schedule = self.depth_controller.plan(
+-                    num_spec_tokens_to_schedule, num_scheduled_tokens, remaining
++                    num_spec_tokens_to_schedule, num_scheduled_tokens, remaining,
++                    context_tokens=max_ctx_len,
+                 )
+
+         scheduler_output = SchedulerOutput(
+@@ -2100,6 +2118,7 @@
+             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
+             skip_drafts=not drafts_needed,
+             ml5_scoring=scoring,
++            ml5_copy_windows=copy_windows or None,
+         )
+
+         # NOTE(Kuntai): this function is designed for multiple purposes:
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -1705,6 +1705,12 @@
+         )
+         seq_lens = self.input_buffers.seq_lens[:num_reqs_padded]
+
++        if scheduler_output.ml5_copy_windows:
++            from ml5_spark.copy_verify import install_copies
++
++            install_copies(scheduler_output.ml5_copy_windows, draft_tokens,
++                           self.req_states, getattr(self.speculator, "draft_logits", None))
++
+         # Some input token ids are directly read from the last sampled tokens
+         # and draft tokens. Also, get the logits indices to sample tokens from.
+         logits_indices = combine_sampled_and_draft_tokens(

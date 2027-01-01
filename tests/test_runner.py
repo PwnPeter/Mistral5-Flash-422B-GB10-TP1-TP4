@@ -416,13 +416,14 @@ class B12xPrefill(unittest.TestCase):
         self.enterContext(mock.patch.dict(sys.modules, packages))
         self.reference = importlib.import_module("b12x.sequence.gdp_prefill.reference")
         packages["b12x.preparation.types"].PreparedCall = lambda run: run
-        packages["b12x.preparation"].PreparationSession = lambda **_: nullcontext(SimpleNamespace(prepare=self.prepare))
+        packages["b12x.preparation"].PreparationSession = lambda **_: SimpleNamespace(prepare=self.prepare, state="OPEN")
         packages["b12x.sequence"].gdp_prefill = SimpleNamespace(
             Caps=lambda **caps: SimpleNamespace(**caps), invocation_from_tensors=lambda **_: "types", run=self.run_reference,
             plan=lambda caps, invocation: SimpleNamespace(caps=caps, request=lambda name, prepare_call: (caps, prepare_call)),
             bind=lambda plan, **tensors: (plan.caps, tensors),
         )  # fmt: skip
         self.enterContext(mock.patch.dict(gdp._B12X_GDP_PREFILL_CACHE, clear=True))
+        self.enterContext(mock.patch.dict(gdp._B12X_GDP_PREFILL_SESSIONS, clear=True))
         self.compiled = []
 
     def prepare(self, requests):

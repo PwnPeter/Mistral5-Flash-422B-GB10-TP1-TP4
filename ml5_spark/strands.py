@@ -420,6 +420,9 @@ def prepare(models, group):
                 continue
             seen.add(id(layer))
             n, k = w.out_features, w.in_features
+            # Above 1536 N tiles b12x drops split-K, including TP1's GDP gate.
+            if n > 1536 * 16 and k in LAYOUT and LAYOUT[k][0] > 1:
+                continue
             if n % 16 == 0 and k in LAYOUT and w.padded_in_features == k:
                 classes.setdefault((n, k), []).append(layer)
     if not classes:

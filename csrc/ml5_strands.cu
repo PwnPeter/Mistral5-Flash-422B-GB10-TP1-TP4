@@ -8,6 +8,10 @@
 #include <stdlib.h>
 #include "dependent_load.cuh"
 
+#if !defined(__launch_bounds__) && !defined(__NVCC__)
+#define __launch_bounds__(...)
+#endif
+
 namespace strands {
 struct Args {
   unsigned* data;
@@ -86,17 +90,68 @@ struct Trailer {
   unsigned c;
 };
 
+__device__ __forceinline__ uint4 stream_load(const uint4* ptr) {
+#ifdef ML5_CPU_SHIM
+  return *ptr;
+#else
+  uint4 v;
+  asm("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+      : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(ptr));
+  return v;
+#endif
+}
+
+__device__ __forceinline__ uint2 stream_load(const uint2* ptr) {
+#ifdef ML5_CPU_SHIM
+  return *ptr;
+#else
+  uint2 v;
+  asm("ld.global.cs.v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(ptr));
+  return v;
+#endif
+}
+
+__device__ __forceinline__ unsigned stream_load(const unsigned* ptr) {
+#ifdef ML5_CPU_SHIM
+  return *ptr;
+#else
+  unsigned v;
+  asm("ld.global.cs.u32 %0, [%1];" : "=r"(v) : "l"(ptr));
+  return v;
+#endif
+}
+
+__device__ __forceinline__ unsigned short stream_load(const unsigned short* ptr) {
+#ifdef ML5_CPU_SHIM
+  return *ptr;
+#else
+  unsigned short v;
+  asm("ld.global.cs.u16 %0, [%1];" : "=h"(v) : "l"(ptr));
+  return v;
+#endif
+}
+
+template <bool Stream, typename T>
+__device__ __forceinline__ T fetch_load(const T* ptr) {
+  if constexpr (Stream) return stream_load(ptr);
+  else return *ptr;
+}
+
+// Stream=true uses ld.global.cs (L1/L2 evict-first, 0 extra registers) on single-pass
+// immutable weight tiles so GB10's 24 MiB L2 stays hot for KV cache and activations.
+// Pre-ACQBULK tiles keep Stream=false so PDL SASS ordering checks stay exact.
+template <bool Stream = false>
 __device__ __forceinline__ Record fetch(const Args& a, int tile, int lane, uint2 h,
                                         int step, int steps, Trailer* carry = nullptr) {
   const bool pair = step < (steps & ~1);
   const int odd = pair ? (step & 1) : 0;
   const unsigned* p = a.data + (tile - odd) * 224;
   Record r;
-  r.a = reinterpret_cast<const uint4*>(p)[lane + odd * 32];
+  r.a = fetch_load<Stream>(reinterpret_cast<const uint4*>(p) + lane + odd * 32);
   if (pair && carry) {
     if (!odd) {
-      uint4 b = reinterpret_cast<const uint4*>(p + 256)[lane];
-      uint2 c = reinterpret_cast<const uint2*>(p + 384)[lane];
+      uint4 b = fetch_load<Stream>(reinterpret_cast<const uint4*>(p + 256) + lane);
+      uint2 c = fetch_load<Stream>(reinterpret_cast<const uint2*>(p + 384) + lane);
       r.b = {b.x, b.y};
       r.c = c.x;
       *carry = {{b.z, b.w}, c.y};
@@ -106,11 +161,11 @@ __device__ __forceinline__ Record fetch(const Args& a, int tile, int lane, uint2
     }
   } else {
     const int at_lane = pair ? 2 * lane + odd : lane;
-    r.b = reinterpret_cast<const uint2*>(p + (pair ? 256 : 128))[at_lane];
-    r.c = p[(pair ? 384 : 192) + at_lane];
+    r.b = fetch_load<Stream>(reinterpret_cast<const uint2*>(p + (pair ? 256 : 128)) + at_lane);
+    r.c = fetch_load<Stream>(p + (pair ? 384 : 192) + at_lane);
   }
   r.plane = ~0u;
-  if (h.x & (1u << lane)) r.plane = a.planes[offset(h, lane)];
+  if (h.x & (1u << lane)) r.plane = fetch_load<Stream>(a.planes + offset(h, lane));
   return r;
 }
 
@@ -147,9 +202,9 @@ __global__ void unpack(Args a) {
   const int block = run / runs, chunk = (run - block * runs) * steps + step;
   const int at = ((block * 16 + lane / 4) * a.k + column(chunk, step, steps, lane % 4)) / 16;
   Trailer carry{};
-  restore_tile(a, fetch(a, tile, lane, a.headers[tile], step, steps, &carry), at);
+  restore_tile(a, fetch<true>(a, tile, lane, a.headers[tile], step, steps, &carry), at);
   if (step + 1 < steps)
-    restore_tile(a, fetch(a, tile + 1, lane, a.headers[tile + 1], step + 1, steps, &carry), at + 1);
+    restore_tile(a, fetch<true>(a, tile + 1, lane, a.headers[tile + 1], step + 1, steps, &carry), at + 1);
 }
 
 __device__ __forceinline__ unsigned scale_pair(unsigned char scale) {
@@ -225,7 +280,12 @@ __device__ __forceinline__ unsigned thread_of_loop() {
 // Logical splits follow the native FP32 reduction tree. Small N can spread
 // splits over SMs, while larger N can finish in shared memory in a single CTA.
 template <int M, bool Across, int K = 0, int S = 0, int W = 0, bool Deep = false>
-__global__ void gemv(Args a) {
+__global__ void
+__launch_bounds__(
+    (W ? (Across ? W : S * W) : 8) * 32,
+    (M == 1 && Across && (K == 5632 || K == 2816)) ? (1024 / ((W ? W : 1) * 32)) : 1
+)
+gemv(Args a) {
   const unsigned thread = W == 3 ? threadIdx.x : thread_of_loop();  // three warps take fewer with one read
   const int lane = thread % 32, warp = thread / 32, row = lane / 4, quad = lane % 4;
   const int k = K ? K : a.k;
@@ -299,11 +359,11 @@ __global__ void gemv(Args a) {
       // The next K128 pair shares its two scale bytes and trailer loads.
       if (!(later & 1)) {
         const int c = Deep ? column(start + later, later, steps, quad) : col_next;
-        const unsigned scale = a.scales[(block * chunks + c / 64) * 16 + row * 2 + (c / 32 & 1)];
+        const unsigned scale = stream_load(&a.scales[(block * chunks + c / 64) * 16 + row * 2 + (c / 32 & 1)]);
         if constexpr (Deep) second_scale = scale;
         else scale_next = scale;
       }
-      const Record item = fetch(a, base + later, lane, h, later, steps, &carry);
+      const Record item = fetch<true>(a, base + later, lane, h, later, steps, &carry);
       if constexpr (Deep) {
         second_tile = item;
         // A paired trailer crosses the 896-byte boundary. Fetch both tiles together.
