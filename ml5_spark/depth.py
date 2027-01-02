@@ -93,11 +93,14 @@ def resolve_think_boundaries(tokenizer=None, model_path: str | Path | None = Non
 
 @dataclass
 class CopyVerifyTelemetry:
-    """Aggregate-only counters separating CopySuffix verification from MTP drafting."""
+    """Aggregate-only counters separating CopySuffix & Rename-Copy verification from MTP drafting."""
 
     copy_proposed_steps: int = 0
     copy_proposed_tokens: int = 0
     copy_accepted_tokens: int = 0
+    rename_proposed_steps: int = 0
+    rename_proposed_tokens: int = 0
+    rename_accepted_tokens: int = 0
     mtp_verified_steps: int = 0
     mtp_verified_tokens: int = 0
     mtp_accepted_tokens: int = 0
@@ -184,6 +187,13 @@ class DepthController(_Acceptance):
             self.telemetry.copy_proposed_tokens += num_proposed
             self.telemetry.copy_accepted_tokens += max(0, min(num_accepted, num_proposed))
 
+    def observe_rename(self, num_proposed: int, num_accepted: int) -> None:
+        """Record Rename-Aware CopySuffix verification separately without altering MTP EMAs."""
+        if num_proposed > 0:
+            self.telemetry.rename_proposed_steps += 1
+            self.telemetry.rename_proposed_tokens += num_proposed
+            self.telemetry.rename_accepted_tokens += max(0, min(num_accepted, num_proposed))
+
     def telemetry_snapshot(self) -> dict[str, int | float]:
         t = self.telemetry
         return {
@@ -192,6 +202,12 @@ class DepthController(_Acceptance):
             "copy_accepted_tokens": t.copy_accepted_tokens,
             "copy_acceptance_rate": (
                 t.copy_accepted_tokens / t.copy_proposed_tokens if t.copy_proposed_tokens else 0.0
+            ),
+            "rename_proposed_steps": t.rename_proposed_steps,
+            "rename_proposed_tokens": t.rename_proposed_tokens,
+            "rename_accepted_tokens": t.rename_accepted_tokens,
+            "rename_acceptance_rate": (
+                t.rename_accepted_tokens / t.rename_proposed_tokens if t.rename_proposed_tokens else 0.0
             ),
             "mtp_verified_steps": t.mtp_verified_steps,
             "mtp_verified_tokens": t.mtp_verified_tokens,

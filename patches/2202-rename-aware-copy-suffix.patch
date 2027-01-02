@@ -1,0 +1,108 @@
+# Wave 22: Lockstep Rename-Aware CopySuffix broadcast (ml5_copy_streams) across
+# TP4/TP3/TP2 into existing deterministic graphs with isolated rename telemetry.
+--- a/vllm/v1/core/sched/output.py
++++ b/vllm/v1/core/sched/output.py
+@@ -368,6 +368,8 @@
+     ml5_scoring: bool = False
+     # Request -> (verification depth, suffix period, sampled). MTP stays rectangular.
+     ml5_copy_windows: dict[str, tuple[int, int, bool]] | None = None
++    # Request -> (depth, base_len, max_placeholders, stream_tokens, sampled) for rename-aware copies.
++    ml5_copy_streams: dict[str, tuple[int, int, int, tuple[int, ...], bool]] | None = None
+ 
+     # Publish these events once this step's worker output is processed, even
+     # when the step schedules no tokens but frees encoder cache entries.
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -943,15 +943,21 @@
+         scoring = False
+         # Promote only the verifier's rows, before token and KV reservations.
+         copy_windows = {}
+-        if (self.num_spec_tokens >= 4 and spec is not None and spec.method == "mtp"
+-                and not spec.enable_adaptive_verification and self.parallel_config.pipeline_parallel_size == 1):
+-            copy_windows = copy_verify.copy_windows(
+-                self.running, self.num_spec_tokens, self.max_model_len,
+-                # A longer step would leave the captured graphs.
+-                min(token_budget, input_budget - len(self.running) * draft_slots,
+-                    self.vllm_config.compilation_config.max_prefill_cudagraph_capture_tokens or copy_verify.MAX_ROWS),
+-                self.depth_controller.trim if self.depth_controller else (),
++        copy_streams = {}
++        if (self.num_spec_tokens >= 2 and spec is not None and spec.method == "mtp"
++                and not spec.enable_adaptive_verification and self.parallel_config.pipeline_parallel_size == 1):
++            graph_budget = min(
++                token_budget, input_budget - len(self.running) * draft_slots,
++                self.vllm_config.compilation_config.max_prefill_cudagraph_capture_tokens or copy_verify.MAX_ROWS,
+             )
++            trim = self.depth_controller.trim if self.depth_controller else ()
++            if self.num_spec_tokens >= 4:
++                copy_windows = copy_verify.copy_windows(
++                    self.running, self.num_spec_tokens, self.max_model_len, graph_budget, trim,
++                )
++            copy_streams = copy_verify.copy_streams(
++                self.running, copy_windows, self.num_spec_tokens, self.max_model_len, graph_budget, trim,
++            )
+         # First, schedule the RUNNING requests.
+         req_index = 0
+         while req_index < len(self.running) and token_budget > 0:
+@@ -991,6 +997,8 @@
+             )
+             if request.request_id in copy_windows:
+                 num_new_tokens = 1 + copy_windows[request.request_id][0]
++            elif request.request_id in copy_streams:
++                num_new_tokens = 1 + copy_streams[request.request_id][0]
+             if (self.depth_controller is not None
+                     and request.request_id in self.depth_controller.trim
+                     and not request.use_structured_output
+@@ -1219,7 +1227,7 @@
+                 )
+                 if num_scheduled_spec_tokens > 0:
+                     spec_token_ids = request.spec_token_ids
+-                    if request.request_id in copy_windows:
++                    if request.request_id in copy_windows or request.request_id in copy_streams:
+                         spec_token_ids = [-1] * num_scheduled_spec_tokens
+                     if len(spec_token_ids) > num_scheduled_spec_tokens:
+                         spec_token_ids = spec_token_ids[:num_scheduled_spec_tokens]
+@@ -2132,6 +2140,7 @@
+             skip_drafts=not drafts_needed,
+             ml5_scoring=scoring,
+             ml5_copy_windows=copy_windows or None,
++            ml5_copy_streams=copy_streams or None,
+         )
+ 
+         # NOTE(Kuntai): this function is designed for multiple purposes:
+@@ -2940,10 +2949,12 @@
+                 num_sampled = self.num_sampled_tokens_per_step
+                 num_accepted = max(len(generated_token_ids) - num_sampled, 0)
+                 if self.depth_controller is not None and not output_is_stale:
+-                    if req_id not in (scheduler_output.ml5_copy_windows or ()):  # copies say nothing about MTP
+-                        self.depth_controller.observe(num_verified, num_accepted, req_id)
+-                    else:
++                    if req_id in (scheduler_output.ml5_copy_streams or ()):
++                        self.depth_controller.observe_rename(num_verified, num_accepted)
++                    elif req_id in (scheduler_output.ml5_copy_windows or ()):
+                         self.depth_controller.observe_copy(num_verified, num_accepted)
++                    else:
++                        self.depth_controller.observe(num_verified, num_accepted, req_id)
+                     if self.depth_controller.boundaries:
+                         for tid in generated_token_ids:
+                             if tid in self.depth_controller.boundaries:
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -1705,11 +1705,14 @@
+         )
+         seq_lens = self.input_buffers.seq_lens[:num_reqs_padded]
+ 
+-        if scheduler_output.ml5_copy_windows:
+-            from ml5_spark.copy_verify import install_copies
++        if scheduler_output.ml5_copy_windows or scheduler_output.ml5_copy_streams:
++            from ml5_spark.copy_verify import install_copies, install_copy_streams
+ 
+-            install_copies(scheduler_output.ml5_copy_windows, draft_tokens,
+-                           self.req_states, getattr(self.speculator, "draft_logits", None))
++            cache = getattr(self.speculator, "draft_logits", None)
++            if scheduler_output.ml5_copy_windows:
++                install_copies(scheduler_output.ml5_copy_windows, draft_tokens, self.req_states, cache)
++            if scheduler_output.ml5_copy_streams:
++                install_copy_streams(scheduler_output.ml5_copy_streams, draft_tokens, self.req_states, cache)
+ 
+         # Some input token ids are directly read from the last sampled tokens
+         # and draft tokens. Also, get the logits indices to sample tokens from.

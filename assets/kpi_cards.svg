@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" version="1.1" width="880" height="162" viewBox="0 0 880 162">
-  <title>Prompt 100K (TP4): 4,405 tok/s &#183; Decode (1 user, TP4): 72.1 tok/s prose / 112.2 tok/s code &#183; Decode (8 users, TP4): 162.4 tok/s &#183; 100K Context (TP4): 67.2 tok/s</title>
+  <title>Prompt 100K (TP4): 4,439 tok/s &#183; Decode (1 user, TP4): 74.0 tok/s prose / 117.2 tok/s code / 101.7 tok/s rename &#183; Decode (8 users, TP4): 162.1 tok/s &#183; 100K Context (TP4): 66.2 tok/s</title>
   <g fill="#161b22" stroke="#30363d" stroke-width="1">
     <rect x="0.5" y="6.5" width="207" height="149" rx="12"/>
     <rect x="224.5" y="6.5" width="207" height="149" rx="12"/>
@@ -14,22 +14,22 @@
       <text x="690" y="34">100K Context (TP4)</text>
     </g>
     <g font-size="31" font-weight="700" fill="#f0f6fc">
-      <text x="18" y="76">4,405<tspan dx="5" font-size="13.5" font-weight="500" fill="#8b949e">tok/s</tspan></text>
-      <text x="242" y="76">72.1<tspan dx="5" font-size="13.5" font-weight="500" fill="#8b949e">tok/s</tspan></text>
-      <text x="466" y="76">162.4<tspan dx="5" font-size="13.5" font-weight="500" fill="#8b949e">tok/s</tspan></text>
-      <text x="690" y="76">67.2<tspan dx="5" font-size="13.5" font-weight="500" fill="#8b949e">tok/s</tspan></text>
+      <text x="18" y="76">4,439<tspan dx="5" font-size="13.5" font-weight="500" fill="#8b949e">tok/s</tspan></text>
+      <text x="242" y="76">74.0<tspan dx="5" font-size="13.5" font-weight="500" fill="#8b949e">tok/s</tspan></text>
+      <text x="466" y="76">162.1<tspan dx="5" font-size="13.5" font-weight="500" fill="#8b949e">tok/s</tspan></text>
+      <text x="690" y="76">66.2<tspan dx="5" font-size="13.5" font-weight="500" fill="#8b949e">tok/s</tspan></text>
     </g>
     <g font-size="11.5" font-weight="600" fill="#3fb950">
-      <text x="18" y="109">25K: 4,439 &#183; 51K: 4,483</text>
-      <text x="242" y="109">112.2 tok/s code (K&#8804;6)</text>
-      <text x="466" y="109">4u: 148.3 &#183; peak 168.0</text>
-      <text x="690" y="109">EXACT_512 4/4 &#183; Vision</text>
+      <text x="18" y="109">25K: 4,421 &#183; 51K: 4,492</text>
+      <text x="242" y="109">117.2 code &#183; 101.7 rename</text>
+      <text x="466" y="109">4u: 153.4 pk &#183; 370K: 156.1</text>
+      <text x="690" y="109">EXACT_512 4/4 &#183; Vis 0.75 s</text>
     </g>
     <g font-size="11.5" font-weight="500" fill="#58a6ff">
-      <text x="18" y="131">TP3: 3,296 &#183; TP2: 1,369</text>
-      <text x="242" y="131">TP3: 52.3 &#183; TP2: 22.6</text>
-      <text x="466" y="131">TP3: 119.5 &#183; TP2 (4u): 30.6</text>
-      <text x="690" y="131">TP3: 51.6 &#183; TP2: 9.1 (PASS)</text>
+      <text x="18" y="131">TP3: 3,329 &#183; TP2: 1,713</text>
+      <text x="242" y="131">TP3: 52.7 &#183; TP2: 22.0</text>
+      <text x="466" y="131">TP3: 129.3 &#183; TP2 (4u): 31.6</text>
+      <text x="690" y="131">TP3: 46.6 &#183; TP2: 15.7 (PASS)</text>
     </g>
   </g>
 </svg>

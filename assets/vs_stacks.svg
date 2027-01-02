@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" version="1.1" width="880" height="558" viewBox="0 0 880 558" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" version="1.1" width="880" height="592" viewBox="0 0 880 592" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
   <title>Single-User Decode Throughput on NVIDIA DGX Spark GB10</title>
-  <rect x="0.5" y="0.5" width="879" height="557" rx="12" fill="#0d1117" stroke="#30363d"/>
+  <rect x="0.5" y="0.5" width="879" height="591" rx="12" fill="#0d1117" stroke="#30363d"/>
   <text x="28" y="34" font-size="15.5" font-weight="600" fill="#f0f6fc">Single-User Decode on NVIDIA DGX Spark GB10</text>
   <text x="28" y="54" font-size="12" fill="#8b949e">Same-silicon GB10 (273 GB/s UMA per node) &#183; fixed-prompt deterministic harness &#183; capped at 2,000 MHz</text>
   <g font-size="11.5" font-weight="500" fill="#8b949e">
@@ -14,66 +14,69 @@
     <text x="464" y="79">Quantized</text>
   </g>
   <g fill="none" stroke="#21262d" stroke-width="1" shape-rendering="crispEdges">
-    <path d="M256.5 116V426 M256.5 462V522"/>
-    <path d="M342.5 116V426 M342.5 462V522"/>
-    <path d="M428.5 116V426 M428.5 462V522"/>
-    <path d="M514.5 116V426 M514.5 462V522"/>
-    <path d="M600.5 116V426 M600.5 462V522"/>
-    <path d="M686.5 116V426 M686.5 462V522"/>
-    <path d="M772.5 116V426 M772.5 462V522"/>
-    <path d="M28 433.5H852"/>
+    <path d="M256.5 116V460 M256.5 496V556"/>
+    <path d="M342.5 116V460 M342.5 496V556"/>
+    <path d="M428.5 116V460 M428.5 496V556"/>
+    <path d="M514.5 116V460 M514.5 496V556"/>
+    <path d="M600.5 116V460 M600.5 496V556"/>
+    <path d="M686.5 116V460 M686.5 496V556"/>
+    <path d="M772.5 116V460 M772.5 496V556"/>
+    <path d="M28 467.5H852"/>
   </g>
   <g font-size="10.5" font-weight="600" letter-spacing="0.5" fill="#8b949e">
     <text x="28" y="108">NATIVE MXFP4 EXPERTS (4&#215;, 3&#215; &amp; 2&#215; GB10)</text>
-    <text x="28" y="454">QUANTIZED WEIGHTS (4&#215; GB10 UNCAPPED)</text>
+    <text x="28" y="488">QUANTIZED WEIGHTS (4&#215; GB10 UNCAPPED)</text>
   </g>
   <!-- Scale: x0=256, 4.30 px per tok/s (0..120 -> 256..772) -->
-  <rect x="256" y="120" width="482.5" height="20" rx="4" fill="#3fb950"/>
-  <rect x="256" y="154" width="310.0" height="20" rx="4" fill="#3fb950"/>
-  <rect x="256" y="188" width="267.9" height="20" rx="4" fill="#6e7681"/>
-  <rect x="256" y="222" width="247.3" height="20" rx="4" fill="#6e7681"/>
-  <rect x="256" y="256" width="236.5" height="20" rx="4" fill="#6e7681"/>
-  <rect x="256" y="290" width="224.9" height="20" rx="4" fill="#58a6ff"/>
-  <rect x="256" y="324" width="190.1" height="20" rx="4" fill="#6e7681"/>
-  <rect x="256" y="358" width="152.2" height="20" rx="4" fill="#6e7681"/>
-  <rect x="256" y="392" width="97.2" height="20" rx="4" fill="#58a6ff"/>
+  <rect x="256" y="120" width="504.0" height="20" rx="4" fill="#3fb950"/>
+  <rect x="256" y="154" width="437.3" height="20" rx="4" fill="#3fb950"/>
+  <rect x="256" y="188" width="318.2" height="20" rx="4" fill="#3fb950"/>
+  <rect x="256" y="222" width="267.9" height="20" rx="4" fill="#6e7681"/>
+  <rect x="256" y="256" width="247.3" height="20" rx="4" fill="#6e7681"/>
+  <rect x="256" y="290" width="236.5" height="20" rx="4" fill="#6e7681"/>
+  <rect x="256" y="324" width="226.6" height="20" rx="4" fill="#58a6ff"/>
+  <rect x="256" y="358" width="190.1" height="20" rx="4" fill="#6e7681"/>
+  <rect x="256" y="392" width="152.2" height="20" rx="4" fill="#6e7681"/>
+  <rect x="256" y="426" width="94.6" height="20" rx="4" fill="#58a6ff"/>
   <g fill="#2b3440" stroke="#484f58" stroke-width="1">
-    <rect x="256" y="466" width="344.0" height="20" rx="4"/>
-    <rect x="256" y="500" width="335.4" height="20" rx="4"/>
+    <rect x="256" y="500" width="348.3" height="20" rx="4"/>
+    <rect x="256" y="534" width="335.4" height="20" rx="4"/>
   </g>
   <g font-size="12" font-weight="500" text-anchor="end">
     <text x="242" y="134.5" fill="#f0f6fc">This Engine (TP4 &#183; Code K&#8804;6)</text>
-    <text x="242" y="168.5" fill="#f0f6fc">This Engine (TP4 &#183; Prose)</text>
-    <text x="242" y="202.5" fill="#c9d1d9">MiaAI-Lab (4&#215; GB10)</text>
-    <text x="242" y="236.5" fill="#c9d1d9">ericlewis (4&#215; GB10)</text>
-    <text x="242" y="270.5" fill="#c9d1d9">getrefined s8 (4&#215; GB10)</text>
-    <text x="242" y="304.5" fill="#f0f6fc">This Engine (TP3 &#183; 2-Cable)</text>
-    <text x="242" y="338.5" fill="#c9d1d9">BKF-Gitty vLLM (4&#215; GB10)</text>
-    <text x="242" y="372.5" fill="#c9d1d9">JordiPosthumus (3&#215; GB10)</text>
-    <text x="242" y="406.5" fill="#f0f6fc">This Engine (TP2 &#183; SSD)</text>
-    <text x="242" y="480.5" fill="#8b949e">getrefined s23 (6-bit, switch)</text>
-    <text x="242" y="514.5" fill="#8b949e">MiaAI-Lab FITQ2 (3.5-bit)</text>
+    <text x="242" y="168.5" fill="#f0f6fc">This Engine (TP4 &#183; Rename)</text>
+    <text x="242" y="202.5" fill="#f0f6fc">This Engine (TP4 &#183; Prose)</text>
+    <text x="242" y="236.5" fill="#c9d1d9">MiaAI-Lab (4&#215; GB10)</text>
+    <text x="242" y="270.5" fill="#c9d1d9">ericlewis (4&#215; GB10)</text>
+    <text x="242" y="304.5" fill="#c9d1d9">getrefined s8 (4&#215; GB10)</text>
+    <text x="242" y="338.5" fill="#f0f6fc">This Engine (TP3 &#183; 2-Cable)</text>
+    <text x="242" y="372.5" fill="#c9d1d9">BKF-Gitty vLLM (4&#215; GB10)</text>
+    <text x="242" y="406.5" fill="#c9d1d9">JordiPosthumus (3&#215; GB10)</text>
+    <text x="242" y="440.5" fill="#f0f6fc">This Engine (TP2 &#183; SSD)</text>
+    <text x="242" y="514.5" fill="#8b949e">getrefined s25 (6-bit, switch)</text>
+    <text x="242" y="548.5" fill="#8b949e">MiaAI-Lab FITQ2 (3.5-bit)</text>
   </g>
   <g font-size="11.5" font-weight="500" paint-order="stroke" stroke="#0d1117" stroke-width="6" stroke-linejoin="round">
-    <text x="748" y="134.5"><tspan font-weight="600" fill="#f0f6fc">112.2</tspan><tspan dx="4" fill="#3fb950">tok/s</tspan></text>
-    <text x="575" y="168.5"><tspan font-weight="600" fill="#f0f6fc">72.1 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#3fb950">peak 72.9 &#183; 2 GHz</tspan></text>
-    <text x="533" y="202.5" fill="#c9d1d9">62.3 tok/s</text>
-    <text x="513" y="236.5" fill="#c9d1d9">57.5 tok/s</text>
-    <text x="502" y="270.5" fill="#c9d1d9">55.0 tok/s</text>
-    <text x="490" y="304.5"><tspan font-weight="600" fill="#f0f6fc">52.3 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#58a6ff">code 66.3 &#183; 2 GHz</tspan></text>
-    <text x="456" y="338.5" fill="#c9d1d9">44.2 tok/s</text>
-    <text x="418" y="372.5" fill="#c9d1d9">35.4 tok/s</text>
-    <text x="362" y="406.5"><tspan font-weight="600" fill="#f0f6fc">22.6 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#58a6ff">peak 27.6 &#183; pread</tspan></text>
-    <text x="609" y="480.5" fill="#8b949e">80.0 tok/s</text>
-    <text x="601" y="514.5" fill="#8b949e">78.0 tok/s</text>
+    <text x="769" y="134.5"><tspan font-weight="600" fill="#f0f6fc">117.2</tspan><tspan dx="4" fill="#3fb950">tok/s</tspan></text>
+    <text x="702" y="168.5"><tspan font-weight="600" fill="#f0f6fc">101.7 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#3fb950">+8.4% ABBA</tspan></text>
+    <text x="583" y="202.5"><tspan font-weight="600" fill="#f0f6fc">74.0 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#3fb950">peak 75.2 &#183; 2 GHz</tspan></text>
+    <text x="533" y="236.5" fill="#c9d1d9">62.3 tok/s</text>
+    <text x="513" y="270.5" fill="#c9d1d9">57.5 tok/s</text>
+    <text x="502" y="304.5" fill="#c9d1d9">55.0 tok/s</text>
+    <text x="492" y="338.5"><tspan font-weight="600" fill="#f0f6fc">52.7 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#58a6ff">code 66.8 &#183; 2 GHz</tspan></text>
+    <text x="456" y="372.5" fill="#c9d1d9">44.2 tok/s</text>
+    <text x="418" y="406.5" fill="#c9d1d9">35.4 tok/s</text>
+    <text x="360" y="440.5"><tspan font-weight="600" fill="#f0f6fc">22.0 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#58a6ff">peak 28.3 &#183; io_uring</tspan></text>
+    <text x="613" y="514.5" fill="#8b949e">81.0 tok/s</text>
+    <text x="601" y="548.5" fill="#8b949e">78.0 tok/s</text>
   </g>
   <g font-size="11" fill="#6e7681" text-anchor="middle">
-    <text x="256" y="542">0</text>
-    <text x="342" y="542">20</text>
-    <text x="428" y="542">40</text>
-    <text x="514" y="542">60</text>
-    <text x="600" y="542">80</text>
-    <text x="686" y="542">100</text>
-    <text x="772" y="542">120</text>
+    <text x="256" y="576">0</text>
+    <text x="342" y="576">20</text>
+    <text x="428" y="576">40</text>
+    <text x="514" y="576">60</text>
+    <text x="600" y="576">80</text>
+    <text x="686" y="576">100</text>
+    <text x="772" y="576">120</text>
   </g>
 </svg>

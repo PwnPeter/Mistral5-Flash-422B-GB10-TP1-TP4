@@ -19,7 +19,7 @@ cluster coordinator invokes `launch.sh --local` once on each selected host. Rank
 
 ## 2. What runs
 
-The build recipe retains `ml5-spark:latest` as its compatibility tag. It applies 96 patches with zero fuzz, including 65 local patches. The pinned ring-s8 sources supply the trunk and expert kernels. Patches 0701, 0702, 0703 and 0705 retain warmup, ordered scoring, long prompt admission and paged prefill. Wave 10 adds 1301–1303 to the Wave 9 series.
+The build recipe retains `ml5-spark:latest` as its compatibility tag. It applies 99 patches with zero fuzz, including 68 local patches. The pinned ring-s8 sources supply the trunk and expert kernels. Patches 0701, 0702, 0703 and 0705 retain warmup, ordered scoring, long prompt admission and paged prefill. Wave 10 adds 1301–1303 to the Wave 9 series.
 
 | Patch | Responsibility |
 |---|---|

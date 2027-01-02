@@ -1,0 +1,203 @@
+# Wave 22: Zero-overhead opt-in GPU/CPU timeline sync audit probe (ML5_TRACE_SYNC_GAP=1)
+# and optional PyTorch sync debug guard (ML5_TRACE_SYNC_DEBUG=warn|error).
+# Hooks strictly outside CUDA graph capture, skipping dummy/profile/empty steps.
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -215,7 +215,7 @@
+     get_uniform_decode_token_count,
+ )
+ from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
+-from ml5_spark import sm121
++from ml5_spark import sm121, sync_probe
+ 
+ logger = init_logger(__name__)
+ 
+@@ -1709,10 +1709,15 @@
+             from ml5_spark.copy_verify import install_copies, install_copy_streams
+ 
+             cache = getattr(self.speculator, "draft_logits", None)
+-            if scheduler_output.ml5_copy_windows:
+-                install_copies(scheduler_output.ml5_copy_windows, draft_tokens, self.req_states, cache)
+-            if scheduler_output.ml5_copy_streams:
+-                install_copy_streams(scheduler_output.ml5_copy_streams, draft_tokens, self.req_states, cache)
++            with (
++                sync_probe.sync_debug_guard()
++                if sync_probe.ENABLED and sync_probe.SYNC_DEBUG
++                else sync_probe.NOOP_CTX
++            ):
++                if scheduler_output.ml5_copy_windows:
++                    install_copies(scheduler_output.ml5_copy_windows, draft_tokens, self.req_states, cache)
++                if scheduler_output.ml5_copy_streams:
++                    install_copy_streams(scheduler_output.ml5_copy_streams, draft_tokens, self.req_states, cache)
+ 
+         # Some input token ids are directly read from the last sampled tokens
+         # and draft tokens. Also, get the logits indices to sample tokens from.
+@@ -2006,6 +2011,8 @@
+                     scheduler_output.aux_output_connector_metadata
+                 )
+             if scheduler_output.total_num_scheduled_tokens == 0:
++                if sync_probe.ENABLED:
++                    sync_probe.probe().on_idle()
+                 # No need to run the model.
+                 empty_output = self.kv_connector.no_forward(scheduler_output)
+                 output = self._merge_ec_connector_no_forward(
+@@ -2330,6 +2337,12 @@
+             input_batch, batch_desc.cg_mode == CUDAGraphMode.FULL
+         )
+         self.step_timing.forward_start()
++        if sync_probe.ENABLED:
++            sync_probe.probe().begin_forward(
++                dummy_run=dummy_run,
++                is_profile=is_profile,
++                num_tokens=scheduler_output.total_num_scheduled_tokens,
++            )
+ 
+         # Run model.
+         if batch_desc.cg_mode == CUDAGraphMode.FULL:
+@@ -2340,7 +2353,17 @@
+             self.kv_connector.pre_forward(
+                 scheduler_output, input_batch, attn_metadata=attn_metadata
+             )
+-            model_output = self.cudagraph_manager.run_fullgraph(batch_desc)
++            if (
++                sync_probe.ENABLED
++                and sync_probe.SYNC_DEBUG
++                and not dummy_run
++                and not is_profile
++                and scheduler_output.total_num_scheduled_tokens > 0
++            ):
++                with sync_probe.sync_debug_guard():
++                    model_output = self.cudagraph_manager.run_fullgraph(batch_desc)
++            else:
++                model_output = self.cudagraph_manager.run_fullgraph(batch_desc)
+         else:
+             # For piecewise and eager mode, just call model().
+             batch_descriptor = BatchDescriptor(
+@@ -2348,18 +2371,29 @@
+                 num_active_loras=batch_desc.num_active_loras,
+             )
+ 
+-            with set_forward_context(
+-                attn_metadata,
+-                self.vllm_config,
+-                num_tokens=input_batch.num_tokens_after_padding,
+-                cudagraph_runtime_mode=batch_desc.cg_mode,
+-                num_tokens_across_dp=dp_sync_state
+-                and dp_sync_state.num_tokens_across_dp,
+-                batch_descriptor=batch_descriptor,
+-                ubatch_slices=ubatch_slices,
+-                slot_mapping=slot_mappings_by_layer,
+-                skip_compiled=skip_compiled,
+-                is_padding=input_batch.is_padding,
++            with (
++                set_forward_context(
++                    attn_metadata,
++                    self.vllm_config,
++                    num_tokens=input_batch.num_tokens_after_padding,
++                    cudagraph_runtime_mode=batch_desc.cg_mode,
++                    num_tokens_across_dp=dp_sync_state
++                    and dp_sync_state.num_tokens_across_dp,
++                    batch_descriptor=batch_descriptor,
++                    ubatch_slices=ubatch_slices,
++                    slot_mapping=slot_mappings_by_layer,
++                    skip_compiled=skip_compiled,
++                    is_padding=input_batch.is_padding,
++                ),
++                sync_probe.sync_debug_guard(
++                    active=(
++                        not dummy_run
++                        and not is_profile
++                        and scheduler_output.total_num_scheduled_tokens > 0
++                    )
++                )
++                if sync_probe.ENABLED and sync_probe.SYNC_DEBUG
++                else sync_probe.NOOP_CTX,
+             ):
+                 self.kv_connector.pre_forward(
+                     scheduler_output, input_batch, attn_metadata=attn_metadata
+@@ -2390,6 +2424,8 @@
+                     model_output = self.model(**model_inputs)
+ 
+         self.kv_connector.finish_forward()
++        if sync_probe.ENABLED:
++            sync_probe.probe().end_forward()
+ 
+         if self.is_last_pp_rank:
+             if self.use_aux_hidden_state_outputs:
+@@ -2501,9 +2537,15 @@
+                 self.pcp_manager.restore_for_sampling(hidden_states, aux_hidden_states)
+             )
+ 
+-        sampler_output, num_sampled, num_rejected = self.sample(
+-            hidden_states, input_batch, grammar_output
+-        )
++        if sync_probe.ENABLED and sync_probe.SYNC_DEBUG:
++            with sync_probe.sync_debug_guard():
++                sampler_output, num_sampled, num_rejected = self.sample(
++                    hidden_states, input_batch, grammar_output
++                )
++        else:
++            sampler_output, num_sampled, num_rejected = self.sample(
++                hidden_states, input_batch, grammar_output
++            )
+ 
+         if self.pp_handler is not None:
+             # Broadcast to non-last PP ranks (handles spec decode multi-token).
+@@ -2609,7 +2651,12 @@
+             spec_hidden_states = get_drafter_hidden_states(
+                 self.model, draft_hidden_states
+             )
+-            with self.draft_context():
++            with (
++                self.draft_context(),
++                sync_probe.sync_debug_guard()
++                if sync_probe.ENABLED and sync_probe.SYNC_DEBUG
++                else sync_probe.NOOP_CTX,
++            ):
+                 draft_tokens = self.speculator.propose(
+                     input_batch,
+                     attn_metadata,
+@@ -2628,17 +2675,22 @@
+                 )
+             if sm121.COPY_SUFFIX and num_spec_tokens > 0 and draft_tokens.shape[0] > 0:
+                 cache = self.speculator.draft_logits
+-                sm121.copy_suffix(
+-                    torch.cuda.current_stream().cuda_stream,
+-                    sm121.COPY_SUFFIX,
+-                    draft_tokens,
+-                    input_batch.idx_mapping,
+-                    num_sampled,
+-                    self.req_states.all_token_ids.gpu,
+-                    self.req_states.total_len.gpu,
+-                    self.sampler.sampling_states.temperature.gpu,
+-                    *(() if cache is None else (cache.values, cache.row_mapping)),
+-                )
++                with (
++                    sync_probe.sync_debug_guard()
++                    if sync_probe.ENABLED and sync_probe.SYNC_DEBUG
++                    else sync_probe.NOOP_CTX
++                ):
++                    sm121.copy_suffix(
++                        torch.cuda.current_stream().cuda_stream,
++                        sm121.COPY_SUFFIX,
++                        draft_tokens,
++                        input_batch.idx_mapping,
++                        num_sampled,
++                        self.req_states.all_token_ids.gpu,
++                        self.req_states.total_len.gpu,
++                        self.sampler.sampling_states.temperature.gpu,
++                        *(() if cache is None else (cache.values, cache.row_mapping)),
++                    )
+             if self.pcp_manager is not None:
+                 self.pcp_manager.sync_drafts(
+                     draft_tokens, input_batch.idx_mapping, self.speculator.draft_logits
+@@ -2671,6 +2723,9 @@
+             # The output copy was enqueued before the drafter's KV writes.
+             async_output.wait_for_stream(self.main_stream)
+ 
++        if sync_probe.ENABLED:
++            sync_probe.probe().end_sample_and_draft()
++
+         return self.kv_connector.add_kv_checksums(async_output)
+ 
+     def _get_num_drafted_and_verified(

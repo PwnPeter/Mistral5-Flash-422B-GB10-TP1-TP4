@@ -1,5 +1,5 @@
 Mistral 5 Flash 422B on NVIDIA DGX Spark GB10 (TP1–TP4) — 100% Native MXFP4 Weights
-Copyright (c) 2026 PwnPeter
+Copyright (c) 2026-2027 PwnPeter
 
 All custom SM 12.1a CUDA kernels, lossless MXFP8/Strands projection encoding,
 resident verification scheduling, switchless TP3 open-chain collectives,
@@ -63,6 +63,15 @@ Adapted sources:
   attention for SP-residual long-context prefill and empty-residual target
   support fallback (vLLM PR #74688), adapted from
   getrefined/nemochonk-flash-4x-dgx-spark at 8a37fe5 (Apache-2.0).
+- ml5_spark/copy_verify.py (RenameSuffixTracker) and
+  patches/2202-rename-aware-copy-suffix.patch: rename-aware suffix drafting
+  (cursor rename tracking, lookahead agreement, whole-prompt boundary, and
+  longest-prefix precedence) adapted from jesdga95/basalt commits
+  b964be0f90..450076d75e (MIT License, Copyright (c) 2026 Jesús Gulfo;
+  full MIT notice preserved in ml5_spark/copy_verify.py and reproduced below).
+- patches/2201-vllm-77406-admission-fix.patch: unified speculative KV admission
+  and terminal-prefill decode-step relief adapted from vllm-project/vllm
+  commits e1f75835d6 (#75724) and 1e4a4a2119 (#77406) (Apache-2.0).
 - csrc/ml5_pager.c (tiered idle-wait backoff): design informed by
   PlusTen-AI/Mistral-5-Flash-TP2 at 2ca82d56 (Apache-2.0).
 - third_party/sparknet/sparknet/oneshot/_host_numa.py: CU_MEM_LOCATION_TYPE_HOST_NUMA
@@ -74,3 +83,26 @@ Adapted sources:
 - csrc/sparknet_header.py generates device flag-wait code from the bundled
   Sparknet source.
 - The BF16 MMA fragment mapping follows b12x's MXFP8 Tensor Core GEMV.
+
+--------------------------------------------------------------------------------
+MIT License (jesdga95/basalt — RenameSuffixTracker in ml5_spark/copy_verify.py)
+--------------------------------------------------------------------------------
+Copyright (c) 2026 Jesús Gulfo
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

@@ -98,3 +98,6 @@ patches/2005-deterministic-tiny-decode.patch
 patches/2101-row-distributed-sparse-attention.patch
 patches/2102-rejection-empty-residual.patch
 patches/2103-copy-verify-telemetry.patch
+patches/2201-vllm-77406-admission-fix.patch
+patches/2202-rename-aware-copy-suffix.patch
+patches/2203-timeline-sync-probe.patch
